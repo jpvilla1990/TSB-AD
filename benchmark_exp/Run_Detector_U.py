@@ -38,20 +38,12 @@ if __name__ == '__main__':
     args = parser.parse_args()
 
 
-    # TEMP EXPERIMENT (SR blend; REMOVE after experiment): RAFA trio runs with use_sr=True,
-    # writing to *_sr dirs/CSVs so baselines stay untouched.
-    _BASE_AD = args.AD_Name
-    if _BASE_AD in ('RAFA_both', 'RAFA_densityonly', 'RAFA_distanceonly'):
-        args.AD_Name = _BASE_AD + '_sr'
-
     target_dir = os.path.join(args.score_dir, args.AD_Name)
     os.makedirs(target_dir, exist_ok = True)
     logging.basicConfig(filename=f'{target_dir}/000_run_{args.AD_Name}.log', level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
     file_list = pd.read_csv(args.file_lsit)['file_name'].values
-    Optimal_Det_HP = Optimal_Uni_algo_HP_dict[_BASE_AD]
-    if _BASE_AD in ('RAFA_both', 'RAFA_densityonly', 'RAFA_distanceonly'):
-        Optimal_Det_HP['use_sr'] = True  # TEMP EXPERIMENT
+    Optimal_Det_HP = Optimal_Uni_algo_HP_dict[args.AD_Name]
     print('Optimal_Det_HP: ', Optimal_Det_HP)
 
     write_csv = []
@@ -76,10 +68,10 @@ if __name__ == '__main__':
         hp_file = dict(Optimal_Det_HP)
         if hp_file.get('debug_csv'):
             hp_file['debug_label'] = filename.split('.')[0]
-        if _BASE_AD in Semisupervise_AD_Pool:
-            output = run_Semisupervise_AD(_BASE_AD, data_train, data, **hp_file)
-        elif _BASE_AD in Unsupervise_AD_Pool:
-            output = run_Unsupervise_AD(_BASE_AD, data, **hp_file)
+        if args.AD_Name in Semisupervise_AD_Pool:
+            output = run_Semisupervise_AD(args.AD_Name, data_train, data, **hp_file)
+        elif args.AD_Name in Unsupervise_AD_Pool:
+            output = run_Unsupervise_AD(args.AD_Name, data, **hp_file)
         else:
             raise Exception(f"{args.AD_Name} is not defined")
 

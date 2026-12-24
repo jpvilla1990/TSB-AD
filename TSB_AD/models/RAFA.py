@@ -53,7 +53,7 @@ import numpy as np
 
 from .base import BaseDetector
 from .vector_db import VectorDB
-from .SR import SR
+ 
 
 
 class RAFA(BaseDetector):
@@ -100,7 +100,6 @@ class RAFA(BaseDetector):
                  radius_percentile=0.15, calib_samples=1000,
                  margin=20, k_min=200, step=25, n_jobs=1, contamination=0.1,
                  use_density=True, use_knn_distance=False,
-                 use_sr=False,
                  chunk_size=None, debug_csv=None):
         super().__init__(contamination=contamination)
         # Optional debug dump: if set to a path, append one row per scored
@@ -111,7 +110,7 @@ class RAFA(BaseDetector):
         self._last_k_used = None
         self._last_s_in_r = None
         self._last_med_dist = None
-        # Score toggles: final score = mean of the enabled components.
+        # Score toggles: final score = max of the enabled components.
         #   use_density       -> ReLU(1 - count_in_radius / median_count_in_radius)
         #   use_knn_distance  -> max(0, median_dist_in_radius / calib_median_dist - 1)  # [0, +inf)
         # (if both are off we fall back to density so a run never degrades)
@@ -119,10 +118,6 @@ class RAFA(BaseDetector):
         self.use_knn_distance = bool(use_knn_distance)
         if not (self.use_density or self.use_knn_distance):
             self.use_density = True
-        # Optional Spectral-Residual component: per-window SR score
-        # (``SR`` from SR.py), min-max normalized to [0, 1], added as an
-        # extra term in the mean of the enabled score components.
-        self.use_sr = bool(use_sr)
         self.slidingWindow = int(slidingWindow)
         self.n_neighbors = int(n_neighbors)
         self.radius_percentile = float(radius_percentile)
@@ -477,51 +472,8 @@ class RAFA(BaseDetector):
         dist_score = np.where(np.isfinite(dist_score), dist_score, 1.0)
         parts = [p for p, on in ((dens_score, self.use_density),
                                  (dist_score, self.use_knn_distance)) if on]
-        if self.use_sr:
-            parts.append(self._sr_window_scores(Z))
-        win_score = np.mean(parts, axis=0)
+        win_score = np.max(parts, axis=0)
         return win_score
-
-    @staticmethod
-    def _sr_window_score(w):
-        """Scalar Spectral-Residual anomaly score for one window.
-
-        Applies ``SR`` (spectral residual, ``SR.py``) to the window's raw
-        values and returns the mean of the time-domain residual signal
-        (higher = more anomalous). Falls back to 0.0 if the transform is
-        undefined for this window length.
-        """
-        w = np.asarray(w, dtype=np.float64).ravel()
-        if w.size < 2:
-            return 0.0
-        try:
-            sr = np.asarray(SR(w, window_size=100), dtype=np.float64)
-        except Exception:
-            return 0.0
-        sr = sr[np.isfinite(sr)]
-        return float(sr.mean()) if sr.size else 0.0
-
-    def _sr_window_scores(self, Z):
-        """Per-window Spectral-Residual score, min-max normalized to [0, 1].
-
-        ``Z`` : shape (M, W) or (M, d*W) — the raw rows ingested at fit time.
-        Multivariate windows are scored per channel and averaged. The result
-        is comparable to the density / kNN-distance components (which also
-        live in [0, 1]) and is averaged into the final score.
-        """
-        Z = np.asarray(Z, dtype=np.float64)
-        M = Z.shape[0]
-        sc = np.empty(M, dtype=np.float64)
-        for i in range(M):
-            row = Z[i]
-            if row.ndim > 1:  # (W, d) -> per-channel SR, then average
-                sc[i] = float(np.mean([self._sr_window_score(row[:, c])
-                                       for c in range(row.shape[1])]))
-            else:
-                sc[i] = self._sr_window_score(row)
-        eps = 1e-12
-        cmin, cmax = float(sc.min()), float(sc.max())
-        return (sc - cmin) / (cmax - cmin + eps)
 
     # ------------------------------------------------------------------ #
     def fit(self, X):
