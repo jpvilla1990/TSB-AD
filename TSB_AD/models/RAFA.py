@@ -96,10 +96,12 @@ class RAFA(BaseDetector):
         layer sweeps thresholds).
     embeddings : bool
         If False (default), windows are the raw (un-normalized) series
-        values — the original RAFA behaviour. If True, windows are first
-        transformed by the embedding model given in ``embeddings_model``
-        (managed by an :class:`FT` object, see ``self.ft``) before
-        ingestion/scoring.
+        values — the original RAFA behaviour. If True, every window is
+        first transformed by the embedding model given in
+        ``embeddings_model`` (managed by an :class:`FT` object, see
+        ``self.ft``); the transform is applied by the vector DB (via
+        ``embedding_fn``) at BOTH ingest and query time, so all distances
+        are measured in the embedding space.
     embeddings_model : str
         Name of the embedding backend used when ``embeddings=True``
         (default ``"times_rcd"``). Must be one of ``FT.VALID_MODELS``;
@@ -618,6 +620,32 @@ class RAFA(BaseDetector):
         d = d[np.isfinite(d)]
         return float(np.median(d)) if d.size else ''
 
+    def _embed_windows(self, Z):
+        """Embed raw windows (M, W*d) into one dense vector per window.
+
+        Used as the Chroma ``embedding_fn`` when ``embeddings=True``:
+        :meth:`_make_windows` flattens each window as (window x features)
+        time-major, so (M, W*d) rows are reshaped to (M, W, d) before the
+        foundation-model forward pass and the output is flattened back to
+        (M, E).  Applied at BOTH ingest and query time so both sides live
+        in the same embedding space.
+        """
+        Z = np.asarray(Z, dtype=np.float32)
+        if Z.ndim == 1:
+            Z = Z[None]
+        M, dim = Z.shape
+        W = int(self.slidingWindow)
+        if dim % W != 0:
+            raise ValueError(
+                f"window row length {dim} is not a multiple of the RAFA "
+                f"window {W}; cannot reshape for embedding")
+        d = dim // W
+        # normalize=False: keep the raw amplitude of each window. Per-window
+        # z-scoring (the default) would strip scale information, which RAFA
+        # relies on for distance-based anomaly scoring.
+        emb = self.ft.embed(Z.reshape(M, W, d), window_size=W, normalize=False)
+        return np.asarray(emb, dtype=np.float32).reshape(M, -1)
+
     def ingest_series(self, Z, gidx):
         """Create a fresh vector DB for this run and ingest the windows.
 
@@ -625,6 +653,11 @@ class RAFA(BaseDetector):
         opens the vector DB, sets the collection (named after the run id)
         and ingests ALL window rows, keyed by their GLOBAL window start
         positions so candidate IDs can be compared against time gaps.
+
+        When ``embeddings=True`` the DB is given the FT foundation-model
+        embedding function so every window is embedded (via
+        :meth:`_embed_windows`) at ingest AND at every query, keeping
+        both sides in the same vector space.
 
         Parameters
         ----------
@@ -636,7 +669,8 @@ class RAFA(BaseDetector):
         gidx = np.asarray(gidx)
         self._db_dir = tempfile.mkdtemp(prefix="rafa_")
         self._run_id = os.path.basename(self._db_dir)
-        self._db = VectorDB(path=self._db_dir)
+        emb_fn = self._embed_windows if self.ft is not None else None
+        self._db = VectorDB(path=self._db_dir, embedding_fn=emb_fn)
         # Chroma rejects names with trailing non-alphanumerics (mkdtemp
         # produces e.g. "rafa_bho89x1_"); strip trailing underscores.
         self._db.set_collection(name=self._run_id.rstrip("_"))
