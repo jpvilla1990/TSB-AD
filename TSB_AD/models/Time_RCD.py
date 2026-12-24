@@ -447,6 +447,91 @@ class Time_RCD(BaseDetector):
         self.decision_scores_ = self.decision_function(X)
         return self.decision_scores_
 
+    def embed(self, X, window_size=None, normalize=True):
+        """Embed a batch of windows into a single dense vector per window.
+
+        Produces window-level embeddings by running each window through the
+        full transformer encoder (so every timestep contributes) and reading
+        the hidden layer that sits directly before the anomaly output: the
+        GELU-applied output of the first anomaly-head linear
+        (``anomaly_head[0]``, Linear d_proj -> d_proj // 2) + ``anomaly_head[1]``.
+        This is the deepest layer that has no parallel branches (i.e. before
+        the 2-way anomaly split and before the separate reconstruction head),
+        so it carries all information of the window while staying on a single
+        path.
+
+        Parameters
+        ----------
+        X : array-like or torch.Tensor
+            Batch of windows with shape (B, window, F), or a single window of
+            shape (window, F).
+        window_size : int, optional
+            Expected window length. If given and a window is shorter it is
+            padded with zeros (masked); if longer it is truncated. If omitted
+            each window is used at its own length.
+        normalize : bool
+            If True (default), each window is z-scored per feature before the
+            forward pass (matching the ``decision_function`` path).
+
+        Returns
+        -------
+        torch.Tensor
+            Embeddings of shape (B, d_proj // 2), one dense vector per window.
+        """
+        data = X
+        if isinstance(data, np.ndarray) or not hasattr(data, "shape"):
+            data = np.asarray(data, dtype=np.float32)
+        if data.ndim == 2:
+            data = data[None, ...]
+        if data.ndim != 3:
+            raise ValueError("Time_RCD.embed expects input with shape (B, window, F) or (window, F).")
+
+        batch_size, seq_len, num_features = data.shape
+        if num_features != self.input_c:
+            raise ValueError(f"Expected {self.input_c} input features, got {num_features}.")
+        if window_size is None:
+            window_size = seq_len
+        window_size = int(window_size)
+        if window_size <= 0:
+            raise ValueError(f"window_size must be positive, got {window_size}")
+
+        if isinstance(data, torch.Tensor):
+            tensor = data.detach().to(torch.float32)
+        else:
+            tensor = torch.from_numpy(data).to(torch.float32)
+        tensor = tensor.to(self.device)
+
+        # Pad / truncate all windows to a uniform length so they can be batched.
+        pad_len = max(0, window_size - seq_len)
+        if pad_len:
+            tensor = F.pad(tensor, (0, 0, 0, pad_len), value=0.0)
+        tensor = tensor[:, :window_size, :]
+
+        # Mask marks the valid (non-padded) timesteps of the common window.
+        mask = torch.ones(batch_size, window_size, dtype=torch.bool, device=tensor.device)
+        if pad_len:
+            mask[:, seq_len:] = False
+
+        if normalize:
+            valid = mask.unsqueeze(-1).to(tensor.dtype)
+            mean = (tensor * valid).sum(dim=1, keepdim=True) / valid.sum(dim=1, keepdim=True).clamp_min(1.0)
+            var = ((tensor - mean) ** 2 * valid).sum(dim=1, keepdim=True) / valid.sum(dim=1, keepdim=True).clamp_min(1.0)
+            std = var.sqrt().clamp_min(EPS)
+            tensor = (tensor - mean) / std
+            tensor = tensor.masked_fill(~mask.unsqueeze(-1), 0.0)
+
+        self.model.eval()
+        with torch.inference_mode():
+            # Full window -> per-timestep embedding (B, window, F, d_proj).
+            local_embeddings = self.model(time_series=tensor, mask=mask)
+            # Hidden layer directly before the anomaly output (single path,
+            # no parallel branches): Linear(d_proj, d_proj // 2) + GELU.
+            hidden = self.model.anomaly_head[1](self.model.anomaly_head[0](local_embeddings))
+            # Pool over the (time, feature) dims -> one dense vector per window.
+            emb = hidden.mean(dim=(1, 2))
+
+        return emb
+
     def decision_function(self, X):
         data = _to_2d_array(X)
         window_size = min(self.win_size, len(data))

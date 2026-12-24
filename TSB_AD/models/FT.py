@@ -92,6 +92,50 @@ class FT:
         )
 
     @property
+    def embedding_dim(self) -> int:
+        """Dimensionality of a single window embedding from :meth:`embed`.
+
+        Time-RCD: ``d_proj // 2`` (the hidden layer directly before the
+        anomaly output), currently 128 for the default config.
+        """
+        model = self._require_loaded()
+        if self.model_name == "times_rcd":
+            return int(model.config.ts_config.d_proj) // 2
+        raise AttributeError(f"{self.model_name!r} does not expose embedding_dim")
+
+    def embed(self, X, window_size=None, normalize=True):
+        """Embed a batch of windows into one dense vector per window.
+
+        Delegates to the loaded foundation model's ``embed``.
+
+        Parameters
+        ----------
+        X : array-like or torch.Tensor
+            Batch of windows with shape (B, window, F), or a single window of
+            shape (window, F).
+        window_size : int, optional
+            Expected window length (shorter windows padded, longer truncated).
+        normalize : bool
+            Per-feature z-score each window before the forward pass.
+
+        Returns
+        -------
+        torch.Tensor
+            Embeddings of shape (B, embedding_dim), one vector per window.
+        """
+        model = self._require_loaded()
+        embed_fn = getattr(model, "embed", None)
+        if embed_fn is None:
+            raise AttributeError(
+                f"Foundation model {self.model_name!r} does not implement embed().")
+        return embed_fn(X, window_size=window_size, normalize=normalize)
+
+    def _require_loaded(self) -> BaseDetector:
+        if self.model is None:
+            self.load()
+        return self.model
+
+    @property
     def is_loaded(self) -> bool:
         """True once the selected foundation model object is loaded."""
         return self.model is not None
