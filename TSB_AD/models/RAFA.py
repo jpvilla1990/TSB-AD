@@ -51,6 +51,7 @@ import tempfile
 
 import numpy as np
 
+from .FT import FT
 from .base import BaseDetector
 from .vector_db import VectorDB
 
@@ -97,17 +98,13 @@ class RAFA(BaseDetector):
         If False (default), windows are the raw (un-normalized) series
         values — the original RAFA behaviour. If True, windows are first
         transformed by the embedding model given in ``embeddings_model``
-        before ingestion/scoring.
+        (managed by an :class:`FT` object, see ``self.ft``) before
+        ingestion/scoring.
     embeddings_model : str
         Name of the embedding backend used when ``embeddings=True``
-        (default ``"times_rcd"``). Must be one of
-        :attr:`VALID_EMBEDDING_MODELS`; any other name raises
-        ``ValueError`` at construction time.
+        (default ``"times_rcd"``). Must be one of ``FT.VALID_MODELS``;
+        any other name raises ``ValueError`` at construction time.
     """
-
-    # Embedding backends supported with ``embeddings=True``. To add a model,
-    # append its name here and implement its window-embedding path.
-    VALID_EMBEDDING_MODELS = ("times_rcd",)
 
     def __init__(self, slidingWindow=100, n_neighbors=100,
                  radius_percentile=0.15, calib_samples=1000,
@@ -118,16 +115,15 @@ class RAFA(BaseDetector):
         super().__init__(contamination=contamination)
         # ---- embedding mode --------------------------------------------- #
         # embeddings=False keeps the original raw-window behaviour. When
-        # True, windows are embedded with ``embeddings_model`` (validated
-        # against VALID_EMBEDDING_MODELS; an unknown name fails fast here).
+        # True, an FT object takes over the embedding foundation model:
+        # it validates the model name (unknown names fail fast there)
+        # and loads it as its ``model`` attribute.
         self.embeddings = bool(embeddings)
-        model = str(embeddings_model).lower()
-        if model not in self.VALID_EMBEDDING_MODELS:
-            raise ValueError(
-                f"embeddings_model={embeddings_model!r} is not a valid "
-                f"RAFA embedding model. Valid models: "
-                f"{', '.join(self.VALID_EMBEDDING_MODELS)}")
-        self.embeddings_model = model
+        self.embeddings_model = str(embeddings_model).lower()
+        if self.embeddings:
+            self.ft = FT(self.embeddings_model)
+        else:
+            self.ft = None
         # Optional debug dump: if set to a path, append one row per scored
         # series (n_samples, n_windows, k_inference) to that CSV.
         self.debug_csv = debug_csv
