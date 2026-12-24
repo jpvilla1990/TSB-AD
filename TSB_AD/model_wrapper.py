@@ -223,7 +223,7 @@ def run_RAFA_densityonly(data, slidingWindow=100, n_neighbors=100,
                     radius_percentile=0.15, calib_samples=1000,
                     margin=20, k_min=200, chunk_size=None, step=25, n_jobs=1, contamination=0.1,
                     use_density=True, use_knn_distance=False,
-                    debug_csv=None, debug_label=''):
+                    use_sr=False, debug_csv=None, debug_label=''):
     """RAFA (raw windows, w=100, P15 radius) with DENSITY score only by default:
     score = ReLU(1 - count_in_radius / median_count_in_radius).
     use_density / use_knn_distance may be overridden via HP_list."""
@@ -234,6 +234,7 @@ def run_RAFA_densityonly(data, slidingWindow=100, n_neighbors=100,
                  chunk_size=chunk_size,
                  step=step, n_jobs=n_jobs, contamination=contamination,
                  use_density=use_density, use_knn_distance=use_knn_distance,
+                 use_sr=use_sr,
                  debug_csv=debug_csv)
     clf.debug_label = debug_label
     try:
@@ -246,7 +247,7 @@ def run_RAFA_distanceonly(data, slidingWindow=100, n_neighbors=100,
                     radius_percentile=0.15, calib_samples=1000,
                     margin=20, k_min=200, chunk_size=None, step=25, n_jobs=1, contamination=0.1,
                     use_density=False, use_knn_distance=True,
-                    debug_csv=None, debug_label=''):
+                    use_sr=False, debug_csv=None, debug_label=''):
     """RAFA (raw windows, w=100, P15 radius) with kNN-DISTANCE score only by default:
     score = ReLU(median in-radius distance / median calibration in-radius
     distance - 1). use_density / use_knn_distance may be overridden via HP_list."""
@@ -257,6 +258,7 @@ def run_RAFA_distanceonly(data, slidingWindow=100, n_neighbors=100,
                  chunk_size=chunk_size,
                  step=step, n_jobs=n_jobs, contamination=contamination,
                  use_density=use_density, use_knn_distance=use_knn_distance,
+                 use_sr=use_sr,
                  debug_csv=debug_csv)
     clf.debug_label = debug_label
     try:
@@ -269,7 +271,7 @@ def run_RAFA_both(data, slidingWindow=100, n_neighbors=100,
                     radius_percentile=0.15, calib_samples=1000,
                     margin=20, k_min=200, chunk_size=None, step=25, n_jobs=1, contamination=0.1,
                     use_density=True, use_knn_distance=True,
-                    debug_csv=None, debug_label=''):
+                    use_sr=False, debug_csv=None, debug_label=''):
     """RAFA (raw windows, w=100, P15 radius) with BOTH scores enabled by default:
     final score = mean(density, knn-distance).
     use_density / use_knn_distance may be overridden via HP_list."""
@@ -280,6 +282,7 @@ def run_RAFA_both(data, slidingWindow=100, n_neighbors=100,
                  chunk_size=chunk_size,
                  step=step, n_jobs=n_jobs, contamination=contamination,
                  use_density=use_density, use_knn_distance=use_knn_distance,
+                 use_sr=use_sr,
                  debug_csv=debug_csv)
     clf.debug_label = debug_label
     try:
