@@ -1,16 +1,18 @@
 # -*- coding: utf-8 -*-
-# EXPERIMENTAL: RAFA variants with the undecision-range + Spectral-Residual
-# score blend enabled. Deliberately standalone so that TSB_AD/HP_list.py and
-# TSB_AD/model_wrapper.py stay unmodified (the feature is not yet in the pool
-# or HP lists). Run from benchmark_exp/ with PYTHONPATH=..
+# EXPERIMENTAL: RAFA variants with an extra Spectral-Residual (SR) window
+# score averaged into the final score: final = mean(over enabled components),
+# e.g. RAFA_both -> mean(density, kNN-distance, SR). Deliberately standalone
+# so that TSB_AD/HP_list.py and TSB_AD/model_wrapper.py stay unmodified (the
+# feature is not yet in the pool or HP lists). Run from benchmark_exp/ with
+# PYTHONPATH=..
 #
 # Usage (one per variant, parallel OK):
-#   PYTHONPATH=.. nohup ../.venv/bin/python Run_RAFA_undec_exp.py --variant RAFA_both > /tmp/rafa_both_undec.log 2>&1 &
-#   PYTHONPATH=.. nohup ../.venv/bin/python Run_RAFA_undec_exp.py --variant RAFA_densityonly > /tmp/rafa_densityonly_undec.log 2>&1 &
-#   PYTHONPATH=.. nohup ../.venv/bin/python Run_RAFA_undec_exp.py --variant RAFA_distanceonly > /tmp/rafa_distanceonly_undec.log 2>&1 &
+#   PYTHONPATH=.. nohup ../.venv/bin/python Run_RAFA_undec_exp.py --variant RAFA_both > /tmp/rafa_both_sr.log 2>&1 &
+#   PYTHONPATH=.. nohup ../.venv/bin/python Run_RAFA_undec_exp.py --variant RAFA_densityonly > /tmp/rafa_densityonly_sr.log 2>&1 &
+#   PYTHONPATH=.. nohup ../.venv/bin/python Run_RAFA_undec_exp.py --variant RAFA_distanceonly > /tmp/rafa_distanceonly_sr.log 2>&1 &
 #
-# Scores/metrics are written under eval/score/uni/<Variant>_undec and
-# eval/metrics/uni/<Variant>_undec.csv so baselines are never overwritten.
+# Scores/metrics are written under eval/score/uni/<Variant>_sr and
+# eval/metrics/uni/<Variant>_sr.csv so baselines are never overwritten.
 
 import argparse
 import logging
@@ -36,10 +38,11 @@ torch.backends.cudnn.benchmark = False
 torch.backends.cudnn.deterministic = True
 
 # Base HPs identical to the main HP_list (radius_percentile 0.4), plus the
-# experimental undecision_range applied when scoring windows.
+# experimental use_sr=True (SR score averaged in when scoring windows).
 BASE = {
     'slidingWindow': 100, 'n_neighbors': 100, 'radius_percentile': 0.4,
     'calib_samples': 1000, 'margin': 20, 'step': 25, 'n_jobs': 1,
+    'use_sr': True,
 }
 VARIANTS = {
     'RAFA_both': dict(BASE, use_density=True, use_knn_distance=True),
@@ -49,10 +52,8 @@ VARIANTS = {
 
 
 if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description='EXPERIMENTAL RAFA undecision-range runs')
+    parser = argparse.ArgumentParser(description='EXPERIMENTAL RAFA SR-score runs')
     parser.add_argument('--variant', type=str, default='RAFA_both', choices=sorted(VARIANTS))
-    parser.add_argument('--undecision_range', type=float, nargs=2, default=[0.4, 0.6],
-                        metavar=('START', 'END'))
     parser.add_argument('--dataset_dir', type=str, default='../Datasets/TSB-AD-U/')
     parser.add_argument('--file_lsit', type=str, default='../Datasets/File_List/TSB-AD-U-Eva.csv')
     parser.add_argument('--score_dir', type=str, default='eval/score/uni/')
@@ -61,9 +62,9 @@ if __name__ == '__main__':
     args = parser.parse_args()
 
     ad_name = args.variant
-    out_name = f'{ad_name}_undec'
-    hp = dict(VARIANTS[ad_name], undecision_range=list(args.undecision_range))
-    print(f'EXPERIMENTAL run: {ad_name} + undecision_range={hp["undecision_range"]}')
+    out_name = f'{ad_name}_sr'
+    hp = dict(VARIANTS[ad_name])
+    print(f'EXPERIMENTAL run: {ad_name} + use_sr={hp["use_sr"]}')
     print('HP:', hp)
 
     target_dir = os.path.join(args.score_dir, out_name)
@@ -91,7 +92,7 @@ if __name__ == '__main__':
                    step=hp['step'], n_jobs=hp['n_jobs'],
                    use_density=hp['use_density'],
                    use_knn_distance=hp['use_knn_distance'],
-                   undecision_range=hp['undecision_range'])
+                   use_sr=hp['use_sr'])
         try:
             clf.fit(data)
             output = clf.decision_scores_.ravel()

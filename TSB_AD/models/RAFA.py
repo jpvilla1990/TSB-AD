@@ -100,7 +100,7 @@ class RAFA(BaseDetector):
                  radius_percentile=0.15, calib_samples=1000,
                  margin=20, k_min=200, step=25, n_jobs=1, contamination=0.1,
                  use_density=True, use_knn_distance=False,
-                 undecision_range=None,
+                 use_sr=False,
                  chunk_size=None, debug_csv=None):
         super().__init__(contamination=contamination)
         # Optional debug dump: if set to a path, append one row per scored
@@ -119,22 +119,10 @@ class RAFA(BaseDetector):
         self.use_knn_distance = bool(use_knn_distance)
         if not (self.use_density or self.use_knn_distance):
             self.use_density = True
-        # Optional undecision-range blending: windows whose (normalized) RAFA
-        # score falls within [start, end] are re-scored with Spectral Residual.
-        if undecision_range is not None:
-            try:
-                _s, _e = float(undecision_range[0]), float(undecision_range[1])
-            except (TypeError, ValueError, IndexError):
-                raise ValueError(
-                    "undecision_range must be [start, end] floats, got "
-                    f"{undecision_range!r}")
-            if _s > _e:
-                raise ValueError(
-                    "undecision_range start must be <= end, got "
-                    f"{undecision_range!r}")
-            self.undecision_range = [_s, _e]
-        else:
-            self.undecision_range = None
+        # Optional Spectral-Residual component: per-window SR score
+        # (``SR`` from SR.py), min-max normalized to [0, 1], added as an
+        # extra term in the mean of the enabled score components.
+        self.use_sr = bool(use_sr)
         self.slidingWindow = int(slidingWindow)
         self.n_neighbors = int(n_neighbors)
         self.radius_percentile = float(radius_percentile)
@@ -489,12 +477,9 @@ class RAFA(BaseDetector):
         dist_score = np.where(np.isfinite(dist_score), dist_score, 1.0)
         parts = [p for p, on in ((dens_score, self.use_density),
                                  (dist_score, self.use_knn_distance)) if on]
+        if self.use_sr:
+            parts.append(self._sr_window_scores(Z))
         win_score = np.mean(parts, axis=0)
-        # Optional undecision-range blending: windows whose (normalized) RAFA
-        # score falls within [start, end] are re-scored with the Spectral
-        # Residual (``SR`` from SR.py) of the window's raw values.
-        if self.undecision_range is not None:
-            win_score = self._blend_undecision_windows(Z, win_score)
         return win_score
 
     @staticmethod
@@ -516,34 +501,16 @@ class RAFA(BaseDetector):
         sr = sr[np.isfinite(sr)]
         return float(sr.mean()) if sr.size else 0.0
 
-    def _blend_undecision_windows(self, Z, win_score):
-        """Re-score "undecided" windows with the Spectral-Residual score.
+    def _sr_window_scores(self, Z):
+        """Per-window Spectral-Residual score, min-max normalized to [0, 1].
 
-        ``self.undecision_range`` = [start, end]. A window is "undecided" if
-        its (min-max normalized) RAFA window score lies within [start, end].
-        For those windows the score is replaced by the Spectral Residual
-        (``SR`` from ``SR.py``) of the window's raw values. Both the RAFA and
-        SR scores are returned on a common [0, 1] scale (min-max normalized
-        over all windows), so the output remains threshold-free for the
-        benchmark metrics.
-
-        Parameters
-        ----------
-        Z : array, shape (M, W) or (M, d*W)
-            Raw windows (the very rows ingested at fit time).
-        win_score : array, shape (M,)
-            The RAFA window score computed in :meth:`_score_all_windows`.
-
-        Returns
-        -------
-        array, shape (M,)
+        ``Z`` : shape (M, W) or (M, d*W) — the raw rows ingested at fit time.
+        Multivariate windows are scored per channel and averaged. The result
+        is comparable to the density / kNN-distance components (which also
+        live in [0, 1]) and is averaged into the final score.
         """
-        start, end = self.undecision_range
         Z = np.asarray(Z, dtype=np.float64)
-        win_score = np.asarray(win_score, dtype=np.float64).ravel()
-        M = win_score.shape[0]
-
-        # Per-window Spectral-Residual score (per channel, averaged).
+        M = Z.shape[0]
         sc = np.empty(M, dtype=np.float64)
         for i in range(M):
             row = Z[i]
@@ -552,14 +519,9 @@ class RAFA(BaseDetector):
                                        for c in range(row.shape[1])]))
             else:
                 sc[i] = self._sr_window_score(row)
-
         eps = 1e-12
-        smin, smax = float(win_score.min()), float(win_score.max())
-        base_norm = (win_score - smin) / (smax - smin + eps)
         cmin, cmax = float(sc.min()), float(sc.max())
-        sc_norm = (sc - cmin) / (cmax - cmin + eps)
-        undecided = (base_norm >= start) & (base_norm <= end)
-        return np.where(undecided, sc_norm, base_norm)
+        return (sc - cmin) / (cmax - cmin + eps)
 
     # ------------------------------------------------------------------ #
     def fit(self, X):
