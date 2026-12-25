@@ -106,7 +106,19 @@ class FT:
     def embed(self, X, window_size=None, normalize=True):
         """Embed a batch of windows into one dense vector per window.
 
-        Delegates to the loaded foundation model's ``embed``.
+        Runs each window through the full transformer encoder (so every
+        timestep contributes) and reads the hidden layer that sits directly
+        before the anomaly output: the GELU-applied output of the first
+        anomaly-head linear (``anomaly_head[0]``, Linear d_proj -> d_proj // 2)
+        + ``anomaly_head[1]``. This is the deepest layer with no parallel
+        branches (i.e. before the 2-way anomaly split and before the separate
+        reconstruction head), so it carries all window information while
+        staying on a single path. Pooled over time and features into one
+        dense vector per window.
+
+        Implemented here (rather than on the foundation-model class) so the
+        upstream model files stay untouched; only the public ``model``
+        attributes of the loaded detector are used.
 
         Parameters
         ----------
@@ -114,21 +126,81 @@ class FT:
             Batch of windows with shape (B, window, F), or a single window of
             shape (window, F).
         window_size : int, optional
-            Expected window length (shorter windows padded, longer truncated).
+            Expected window length. If given and a window is shorter it is
+            padded with zeros (masked); if longer it is truncated. If omitted
+            each window is used at its own length.
         normalize : bool
-            Per-feature z-score each window before the forward pass.
+            If True (default), each window is z-scored per feature before the
+            forward pass (matching the ``decision_function`` path).
 
         Returns
         -------
         torch.Tensor
-            Embeddings of shape (B, embedding_dim), one vector per window.
+            Embeddings of shape (B, embedding_dim), one dense vector per window.
         """
+        import numpy as np
+        import torch
+        import torch.nn.functional as F
+
+        EPS = 1e-8
         model = self._require_loaded()
-        embed_fn = getattr(model, "embed", None)
-        if embed_fn is None:
-            raise AttributeError(
-                f"Foundation model {self.model_name!r} does not implement embed().")
-        return embed_fn(X, window_size=window_size, normalize=normalize)
+        nn_model = model.model  # TimeSeriesPretrainModel (nn.Module)
+
+        data = X
+        if isinstance(data, np.ndarray) or not hasattr(data, "shape"):
+            data = np.asarray(data, dtype=np.float32)
+        if data.ndim == 2:
+            data = data[None, ...]
+        if data.ndim != 3:
+            raise ValueError(
+                "FT.embed expects input with shape (B, window, F) or (window, F).")
+
+        batch_size, seq_len, num_features = data.shape
+        if num_features != model.input_c:
+            raise ValueError(f"Expected {model.input_c} input features, got {num_features}.")
+        if window_size is None:
+            window_size = seq_len
+        window_size = int(window_size)
+        if window_size <= 0:
+            raise ValueError(f"window_size must be positive, got {window_size}")
+
+        if isinstance(data, torch.Tensor):
+            tensor = data.detach().to(torch.float32)
+        else:
+            tensor = torch.from_numpy(data).to(torch.float32)
+        tensor = tensor.to(model.device)
+
+        # Pad / truncate all windows to a uniform length so they can be batched.
+        pad_len = max(0, window_size - seq_len)
+        if pad_len:
+            tensor = F.pad(tensor, (0, 0, 0, pad_len), value=0.0)
+        tensor = tensor[:, :window_size, :]
+
+        # Mask marks the valid (non-padded) timesteps of the common window.
+        mask = torch.ones(batch_size, window_size, dtype=torch.bool, device=tensor.device)
+        if pad_len:
+            mask[:, seq_len:] = False
+
+        if normalize:
+            valid = mask.unsqueeze(-1).to(tensor.dtype)
+            denom = valid.sum(dim=1, keepdim=True).clamp_min(1.0)
+            mean = (tensor * valid).sum(dim=1, keepdim=True) / denom
+            var = ((tensor - mean) ** 2 * valid).sum(dim=1, keepdim=True) / denom
+            std = var.sqrt().clamp_min(EPS)
+            tensor = (tensor - mean) / std
+            tensor = tensor.masked_fill(~mask.unsqueeze(-1), 0.0)
+
+        nn_model.eval()
+        with torch.inference_mode():
+            # Full window -> per-timestep embedding (B, window, F, d_proj).
+            local_embeddings = nn_model(time_series=tensor, mask=mask)
+            # Hidden layer directly before the anomaly output (single path,
+            # no parallel branches): Linear(d_proj, d_proj // 2) + GELU.
+            hidden = nn_model.anomaly_head[1](nn_model.anomaly_head[0](local_embeddings))
+            # Pool over the (time, feature) dims -> one dense vector per window.
+            emb = hidden.mean(dim=(1, 2))
+
+        return emb
 
     def _require_loaded(self) -> BaseDetector:
         if self.model is None:
