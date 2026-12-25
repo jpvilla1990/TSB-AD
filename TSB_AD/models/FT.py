@@ -17,6 +17,11 @@ without touching RAFA.
 
 from __future__ import annotations
 
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from .Time_RCD import Time_RCD
 from .base import BaseDetector
 
 
@@ -82,8 +87,6 @@ class FT:
 
     def _load_times_rcd(self) -> BaseDetector:
         """Load the Time-RCD pretrain model as the FT model object."""
-        from .Time_RCD import Time_RCD  # deferred: torch + HF download
-
         return Time_RCD(
             batch_size=self.batch_size,
             device=self.device,
@@ -138,10 +141,6 @@ class FT:
         torch.Tensor
             Embeddings of shape (B, embedding_dim), one dense vector per window.
         """
-        import numpy as np
-        import torch
-        import torch.nn.functional as F
-
         EPS = 1e-8
         model = self._require_loaded()
         nn_model = model.model  # TimeSeriesPretrainModel (nn.Module)

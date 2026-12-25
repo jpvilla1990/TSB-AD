@@ -45,6 +45,7 @@ Notes
 
 from __future__ import annotations
 
+import csv
 import os
 import shutil
 import tempfile
@@ -606,14 +607,13 @@ class RAFA(BaseDetector):
             self.close()  # release the DB regardless of scoring outcome
         # ---- 5) optional debug row -------------------------------------- #
         if self.debug_csv:
-            import csv, os as _os
             s = getattr(self, '_last_s_in_r', None)
             fin = np.isfinite(s) if s is not None else None
             d_all = np.asarray(getattr(self, '_last_d_all', None),
                                dtype=np.float64)
             if d_all.size:
                 d_all = d_all[np.isfinite(d_all)]
-            new = not _os.path.exists(self.debug_csv)
+            new = not os.path.exists(self.debug_csv)
             with open(self.debug_csv, 'a', newline='') as f:
                 w = csv.writer(f)
                 if new:
