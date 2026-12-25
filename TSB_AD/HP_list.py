@@ -353,7 +353,9 @@ Optimal_Uni_algo_HP_dict = {
     'SHADE': {'base_url': 'https://shade.avara-ai.com', 'split': 'eval', 'prefix_precision_guard': True, 'prefix_precision_guard_min_length': 50000, 'prefix_precision_guard_anchors': 1},
     'AxonAD': {'win_size': 100, 'd_model': 128, 'num_heads': 8, 'lr': 0.0005, 'kl_tail_k': 10, 'forecast_steps': 1},
     'VERITY_AD': {},
-    'RAFA_densityonly': {'slidingWindow': 100, 'n_neighbors': 100, 'radius_percentile': 0.4, 'calib_samples': 1000, 'margin': 20, 'k_min': 200, 'step': 25, 'n_jobs': 1, 'use_density': True, 'use_knn_distance': False, 'debug_csv': '../RAFA_densityonly_debug.csv', 'debug_label': 'RAFA_densityonly'},
-    'RAFA_distanceonly': {'slidingWindow': 100, 'n_neighbors': 100, 'radius_percentile': 0.4, 'calib_samples': 1000, 'margin': 20, 'k_min': 200, 'step': 25, 'n_jobs': 1, 'use_density': False, 'use_knn_distance': True, 'debug_csv': '../RAFA_distanceonly_debug.csv', 'debug_label': 'RAFA_distanceonly'},
-    'RAFA_both': {'slidingWindow': 100, 'n_neighbors': 100, 'radius_percentile': 0.4, 'calib_samples': 1000, 'margin': 20, 'k_min': 200, 'step': 25, 'n_jobs': 1, 'use_density': True, 'use_knn_distance': True, 'debug_csv': '../RAFA_both_debug.csv', 'debug_label': 'RAFA_both'},
+    # EXPERIMENT: GLOBAL per-feature z-score of the whole series before windowing.
+    # Easy revert: delete the 'global_normalize': True entries below.
+    'RAFA_densityonly': {'slidingWindow': 100, 'n_neighbors': 100, 'radius_percentile': 0.4, 'calib_samples': 1000, 'margin': 20, 'k_min': 200, 'step': 25, 'n_jobs': 1, 'use_density': True, 'use_knn_distance': False, 'global_normalize': True, 'debug_csv': '../RAFA_densityonly_debug.csv', 'debug_label': 'RAFA_densityonly'},
+    'RAFA_distanceonly': {'slidingWindow': 100, 'n_neighbors': 100, 'radius_percentile': 0.4, 'calib_samples': 1000, 'margin': 20, 'k_min': 200, 'step': 25, 'n_jobs': 1, 'use_density': False, 'use_knn_distance': True, 'global_normalize': True, 'debug_csv': '../RAFA_distanceonly_debug.csv', 'debug_label': 'RAFA_distanceonly'},
+    'RAFA_both': {'slidingWindow': 100, 'n_neighbors': 100, 'radius_percentile': 0.4, 'calib_samples': 1000, 'margin': 20, 'k_min': 200, 'step': 25, 'n_jobs': 1, 'use_density': True, 'use_knn_distance': True, 'global_normalize': True, 'debug_csv': '../RAFA_both_debug.csv', 'debug_label': 'RAFA_both'},
 }

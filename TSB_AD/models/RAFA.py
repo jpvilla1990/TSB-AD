@@ -94,14 +94,19 @@ class RAFA(BaseDetector):
     contamination : float
         Passed to BaseDetector for API compatibility; unused (the metric
         layer sweeps thresholds).
+    global_normalize : bool
+        If True (default), the whole series is z-scored per feature
+        (global mean/std) before windowing, so every window — at ingest
+        AND scoring time — sees globally-normalized values. If False,
+        windows keep the original raw amplitudes.
     embeddings : bool
-        If False (default), windows are the raw (un-normalized) series
-        values — the original RAFA behaviour. If True, every window is
-        first transformed by the embedding model given in
-        ``embeddings_model`` (managed by an :class:`FT` object, see
-        ``self.ft``); the transform is applied by the vector DB (via
-        ``embedding_fn``) at BOTH ingest and query time, so all distances
-        are measured in the embedding space.
+        If True (default), every window is first transformed by the
+        embedding model given in ``embeddings_model`` (managed by an
+        :class:`FT` object, see ``self.ft``); the transform is applied by
+        the vector DB (via ``embedding_fn``) at BOTH ingest and query
+        time, so all distances are measured in the embedding space. If
+        False, windows are the raw series values (original RAFA
+        behaviour).
     embeddings_model : str
         Name of the embedding backend used when ``embeddings=True``
         (default ``"times_rcd"``). Must be one of ``FT.VALID_MODELS``;
@@ -113,13 +118,19 @@ class RAFA(BaseDetector):
                  margin=20, k_min=200, step=25, n_jobs=1, contamination=0.1,
                  use_density=True, use_knn_distance=False,
                  chunk_size=None, debug_csv=None,
-                 embeddings=False, embeddings_model="times_rcd"):
+                 global_normalize=True,
+                 embeddings=True, embeddings_model="times_rcd"):
         super().__init__(contamination=contamination)
-        # ---- embedding mode --------------------------------------------- #
-        # embeddings=False keeps the original raw-window behaviour. When
-        # True, an FT object takes over the embedding foundation model:
-        # it validates the model name (unknown names fail fast there)
-        # and loads it as its ``model`` attribute.
+        # Default ON: z-score the WHOLE series (global mean/std per feature)
+        # before windowing, so every window — at ingest AND scoring time —
+        # sees globally-normalized values. Set False to restore the original
+        # raw-amplitude behaviour.
+        self.global_normalize = bool(global_normalize)
+        # ---- embedding mode (default ON) -------------------------------- #
+        # By default an FT object takes over the embedding foundation model
+        # (Time_RCD): it validates the model name (unknown names fail fast
+        # there) and loads it as its ``model`` attribute. Set embeddings
+        # False to keep the original raw-window behaviour instead.
         self.embeddings = bool(embeddings)
         self.embeddings_model = str(embeddings_model).lower()
         if self.embeddings:
@@ -498,6 +509,19 @@ class RAFA(BaseDetector):
                                  (dist_score, self.use_knn_distance)) if on]
         return np.mean(parts, axis=0)
 
+    @staticmethod
+    def _global_normalize(X):
+        """Z-score the WHOLE series per feature (global mean/std).
+
+        Applied once in :meth:`fit` before windowing, so ingest and scoring
+        both operate on globally-normalized windows (relative amplitudes
+        within a series are preserved; absolute scale is removed).
+        """
+        mu = X.mean(axis=0, keepdims=True)
+        sd = X.std(axis=0, keepdims=True)
+        sd = np.where(sd < 1e-12, 1.0, sd)
+        return (X - mu) / sd
+
     # ------------------------------------------------------------------ #
     def fit(self, X):
         """Score the series and cache the result in ``decision_scores_``.
@@ -523,6 +547,8 @@ class RAFA(BaseDetector):
         elif X.ndim != 2:
             raise ValueError(f"X must be 1D (n,) or 2D (n, d); got shape {X.shape}")
         n = X.shape[0]
+        if self.global_normalize:
+            X = self._global_normalize(X)
         if self.chunk_size is None:
             self.decision_scores_ = self.fit_chunk(X)
         else:
@@ -644,6 +670,10 @@ class RAFA(BaseDetector):
         # z-scoring (the default) would strip scale information, which RAFA
         # relies on for distance-based anomaly scoring.
         emb = self.ft.embed(Z.reshape(M, W, d), window_size=W, normalize=False)
+        # FT.embed returns a torch tensor on the foundation model's device
+        # (CUDA when available) — np.asarray can't convert CUDA tensors.
+        if hasattr(emb, "detach"):
+            emb = emb.detach().cpu().numpy()
         return np.asarray(emb, dtype=np.float32).reshape(M, -1)
 
     def ingest_series(self, Z, gidx):
