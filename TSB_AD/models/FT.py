@@ -106,7 +106,7 @@ class FT:
             return int(model.config.ts_config.d_proj) // 2
         raise AttributeError(f"{self.model_name!r} does not expose embedding_dim")
 
-    def embed(self, X, window_size=None, normalize=True):
+    def embed(self, X, window_size=None, normalize=True, layer="local"):
         """Embed a batch of windows into one dense vector per window.
 
         Runs each window through the full transformer encoder (so every
@@ -193,11 +193,19 @@ class FT:
         with torch.inference_mode():
             # Full window -> per-timestep embedding (B, window, F, d_proj).
             local_embeddings = nn_model(time_series=tensor, mask=mask)
-            # Hidden layer directly before the anomaly output (single path,
-            # no parallel branches): Linear(d_proj, d_proj // 2) + GELU.
-            hidden = nn_model.anomaly_head[1](nn_model.anomaly_head[0](local_embeddings))
+            if layer == "local":
+                # 256-d encoder output (local_embeddings, d_proj, before the
+                # anomaly head): (B, window, F, d_proj).
+                chosen = local_embeddings
+            elif layer == "anomaly":
+                # Hidden layer directly before the anomaly output (single
+                # path, no parallel branches): Linear(d_proj, d_proj // 2) + GELU.
+                chosen = nn_model.anomaly_head[1](nn_model.anomaly_head[0](local_embeddings))
+            else:
+                raise ValueError(
+                    f"Unknown layer {layer!r}; expected 'local' or 'anomaly'")
             # Pool over the (time, feature) dims -> one dense vector per window.
-            emb = hidden.mean(dim=(1, 2))
+            emb = chosen.mean(dim=(1, 2))
 
         return emb
 

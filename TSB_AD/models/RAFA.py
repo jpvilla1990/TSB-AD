@@ -120,7 +120,8 @@ class RAFA(BaseDetector):
                  use_density=True, use_knn_distance=False,
                  chunk_size=None, debug_csv=None,
                  global_normalize=True,
-                 embeddings=True, embeddings_model="times_rcd"):
+                 embeddings=True, embeddings_model="times_rcd",
+                 embed_layer="local"):
         super().__init__(contamination=contamination)
         # Default ON: z-score the WHOLE series (global mean/std per feature)
         # before windowing, so every window — at ingest AND scoring time —
@@ -134,6 +135,10 @@ class RAFA(BaseDetector):
         # False to keep the original raw-window behaviour instead.
         self.embeddings = bool(embeddings)
         self.embeddings_model = str(embeddings_model).lower()
+        # Which FT layer to read embeddings from: "local" (default, the
+        # 256-d encoder output local_embeddings, before the anomaly head)
+        # or "anomaly" (the GELU-anomaly-head hidden layer).
+        self.embed_layer = str(embed_layer).lower()
         if self.embeddings:
             self.ft = FT(self.embeddings_model)
         else:
@@ -669,7 +674,8 @@ class RAFA(BaseDetector):
         # normalize=False: keep the raw amplitude of each window. Per-window
         # z-scoring (the default) would strip scale information, which RAFA
         # relies on for distance-based anomaly scoring.
-        emb = self.ft.embed(Z.reshape(M, W, d), window_size=W, normalize=False)
+        emb = self.ft.embed(Z.reshape(M, W, d), window_size=W, normalize=False,
+                            layer=getattr(self, 'embed_layer', 'local'))
         # FT.embed returns a torch tensor on the foundation model's device
         # (CUDA when available) — np.asarray can't convert CUDA tensors.
         if hasattr(emb, "detach"):

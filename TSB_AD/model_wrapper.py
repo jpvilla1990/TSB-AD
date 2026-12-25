@@ -7,7 +7,7 @@ from sklearn.preprocessing import MinMaxScaler
 from .utils.slidingWindows import find_length_rank
 
 Unsupervise_AD_Pool = ['FFT', 'SR', 'NORMA', 'Series2Graph', 'Sub_IForest', 'IForest', 'LOF', 'Sub_LOF', 'POLY', 'MatrixProfile', 'Sub_PCA', 'PCA', 'HBOS',
-                        'Sub_HBOS', 'KNN', 'Sub_KNN','KMeansAD', 'KMeansAD_U', 'KShapeAD', 'COPOD', 'CBLOF', 'COF', 'EIF', 'RobustPCA', 'MMPAD', 'Lag_Llama', 'TimesFM', 'Chronos', 'MOMENT_ZS', 'TSPulse_ZS', 'Time_RCD', 'HSF_U', 'HSF_Causal', 'RAFA_densityonly', 'RAFA_distanceonly', 'RAFA_both', 'RAFA_emb1000']
+                        'Sub_HBOS', 'KNN', 'Sub_KNN','KMeansAD', 'KMeansAD_U', 'KShapeAD', 'COPOD', 'CBLOF', 'COF', 'EIF', 'RobustPCA', 'MMPAD', 'Lag_Llama', 'TimesFM', 'Chronos', 'MOMENT_ZS', 'TSPulse_ZS', 'Time_RCD', 'HSF_U', 'HSF_Causal', 'RAFA_densityonly', 'RAFA_distanceonly', 'RAFA_both', 'RAFA_emb']
 Semisupervise_AD_Pool = ['Left_STAMPi', 'SAND', 'MCD', 'Sub_MCD', 'OCSVM', 'Sub_OCSVM', 'AutoEncoder', 'CNN', 'LSTMAD', 'TranAD', 'USAD', 'OmniAnomaly', 'PatchTST',
                         'AnomalyTransformer', 'TimesNet', 'FITS', 'Donut', 'OFA', 'MOMENT_FT', 'M2N2', 'TSPulse_FT', 'xLSTMAD', 'CHARM', 'StreamVAE', 'HSF', 'PaAno_PAI', 'SHADE', 'TimeRCD_MAFT', 'AxonAD', 'VERITY_AD', 'Syntropic']
 
@@ -294,14 +294,15 @@ def run_RAFA_both(data, slidingWindow=100, n_neighbors=100,
     finally:
         clf.close()
 
-def run_RAFA_emb1000(data, slidingWindow=1000, n_neighbors=100,
+def run_RAFA_emb(data, slidingWindow=100, n_neighbors=100,
                     radius_percentile=0.4, calib_samples=1000,
                     margin=20, k_min=200, chunk_size=None, step=25, n_jobs=1, contamination=0.1,
                     use_density=True, use_knn_distance=True,
                     global_normalize=True,
                     embeddings=True, embeddings_model='times_rcd',
+                    embed_layer='local',
                     debug_csv=None, debug_label=''):
-    """RAFA with Time-RCD embeddings ACTIVE, window size 1000, global z-score
+    """RAFA with Time-RCD embeddings ACTIVE, window size 100, global z-score
     normalization ON. Score = mean(density, knn-distance) in embedding space."""
     from .models.RAFA import RAFA
     clf = RAFA(slidingWindow=slidingWindow, n_neighbors=n_neighbors,
@@ -312,6 +313,7 @@ def run_RAFA_emb1000(data, slidingWindow=1000, n_neighbors=100,
                  use_density=use_density, use_knn_distance=use_knn_distance,
                  global_normalize=global_normalize,
                  embeddings=embeddings, embeddings_model=embeddings_model,
+                 embed_layer=embed_layer,
                  debug_csv=debug_csv)
     clf.debug_label = debug_label
     try:
