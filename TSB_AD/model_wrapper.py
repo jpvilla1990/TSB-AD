@@ -7,7 +7,7 @@ from sklearn.preprocessing import MinMaxScaler
 from .utils.slidingWindows import find_length_rank
 
 Unsupervise_AD_Pool = ['FFT', 'SR', 'NORMA', 'Series2Graph', 'Sub_IForest', 'IForest', 'LOF', 'Sub_LOF', 'POLY', 'MatrixProfile', 'Sub_PCA', 'PCA', 'HBOS',
-                        'Sub_HBOS', 'KNN', 'Sub_KNN','KMeansAD', 'KMeansAD_U', 'KShapeAD', 'COPOD', 'CBLOF', 'COF', 'EIF', 'RobustPCA', 'MMPAD', 'Lag_Llama', 'TimesFM', 'Chronos', 'MOMENT_ZS', 'TSPulse_ZS', 'Time_RCD', 'HSF_U', 'HSF_Causal', 'RAFA_densityonly', 'RAFA_distanceonly', 'RAFA_both', 'RAFA_knnonly', 'RAFA_dd']
+                        'Sub_HBOS', 'KNN', 'Sub_KNN','KMeansAD', 'KMeansAD_U', 'KShapeAD', 'COPOD', 'CBLOF', 'COF', 'EIF', 'RobustPCA', 'MMPAD', 'Lag_Llama', 'TimesFM', 'Chronos', 'MOMENT_ZS', 'TSPulse_ZS', 'Time_RCD', 'HSF_U', 'HSF_Causal', 'RAFA_density_only', 'RAFA_distance_in_radius_only', 'RAFA_all', 'RAFA_knn_only', 'RAFA_dd']
 Semisupervise_AD_Pool = ['Left_STAMPi', 'SAND', 'MCD', 'Sub_MCD', 'OCSVM', 'Sub_OCSVM', 'AutoEncoder', 'CNN', 'LSTMAD', 'TranAD', 'USAD', 'OmniAnomaly', 'PatchTST',
                         'AnomalyTransformer', 'TimesNet', 'FITS', 'Donut', 'OFA', 'MOMENT_FT', 'M2N2', 'TSPulse_FT', 'xLSTMAD', 'CHARM', 'StreamVAE', 'HSF', 'PaAno_PAI', 'SHADE', 'TimeRCD_MAFT', 'AxonAD', 'VERITY_AD', 'Syntropic']
 
@@ -219,7 +219,7 @@ def run_KNN(data, slidingWindow=1, n_neighbors=10, method='largest', n_jobs=1):
     score = clf.decision_scores_
     return score.ravel()
 
-def run_RAFA_densityonly(data, slidingWindow=100, n_neighbors=100,
+def run_RAFA_density_only(data, slidingWindow=100, n_neighbors=100,
                     radius_percentile=0.15, calib_samples=1000,
                     margin=20, k_min=200, chunk_size=None, step=25, n_jobs=1, contamination=0.1,
                     use_density=True, use_distance_in_radius=False, use_knn_dist=False,
@@ -246,7 +246,7 @@ def run_RAFA_densityonly(data, slidingWindow=100, n_neighbors=100,
     finally:
         clf.close()
 
-def run_RAFA_distanceonly(data, slidingWindow=100, n_neighbors=100,
+def run_RAFA_distance_in_radius_only(data, slidingWindow=100, n_neighbors=100,
                     radius_percentile=0.15, calib_samples=1000,
                     margin=20, k_min=200, chunk_size=None, step=25, n_jobs=1, contamination=0.1,
                     use_density=False, use_distance_in_radius=True, use_knn_dist=False,
@@ -273,7 +273,7 @@ def run_RAFA_distanceonly(data, slidingWindow=100, n_neighbors=100,
     finally:
         clf.close()
 
-def run_RAFA_both(data, slidingWindow=100, n_neighbors=100,
+def run_RAFA_all(data, slidingWindow=100, n_neighbors=100,
                     radius_percentile=0.15, calib_samples=1000,
                     margin=20, k_min=200, chunk_size=None, step=25, n_jobs=1, contamination=0.1,
                     use_density=True, use_distance_in_radius=True, use_knn_dist=False,
@@ -303,7 +303,7 @@ def run_RAFA_both(data, slidingWindow=100, n_neighbors=100,
     finally:
         clf.close()
 
-def run_RAFA_knnonly(data, slidingWindow=100, n_neighbors=100,
+def run_RAFA_knn_only(data, slidingWindow=100, n_neighbors=100,
                     radius_percentile=0.15, calib_samples=1000,
                     margin=20, k_min=200, chunk_size=None, step=25, n_jobs=1, contamination=0.1,
                     use_density=False, use_distance_in_radius=False, use_knn_dist=True,
