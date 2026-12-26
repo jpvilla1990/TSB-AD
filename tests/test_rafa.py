@@ -198,12 +198,16 @@ def _brute_window_scores(Z, gidx, k, radius, median_count, margin=20):
     W = Z.shape[1]
     sq = (Z ** 2).sum(axis=1)
     d2 = np.maximum(sq[:, None] + sq[None, :] - 2.0 * (Z @ Z.T), 0.0)
-    # Chroma caps k at the collection size and never returns the self row.
+    # Chroma caps k at the collection size and NEVER returns the self row:
+    # it yields the k_fetch nearest NON-self neighbours. Mirror that exactly
+    # (self -> inf, then top k_fetch) so the reference candidate pool is
+    # identical to the detector's — k_fetch non-self candidates, not k_fetch
+    # minus one (argpartition over the full matrix would otherwise include
+    # the self row and drop one genuine slot).
     k_fetch = min(k, M - 1)
-    if k_fetch >= M:  # argpartition kth must be < M; take all columns
-        part = np.arange(M)[:, None].repeat(M, axis=1)
-    else:
-        part = np.argpartition(d2, k_fetch, axis=1)[:, :k_fetch]
+    d2s = d2.copy()
+    np.fill_diagonal(d2s, np.inf)
+    part = np.argpartition(d2s, k_fetch, axis=1)[:, :k_fetch]
     cand = part
     cdist = d2[np.arange(M)[:, None], part]
     s_in_r = np.zeros(M)
@@ -255,7 +259,11 @@ def test_scoring_matches_brute_force():
     # the collection must store raw windows (not Time-RCD embeddings).
     proto = RAFA(slidingWindow=W, n_neighbors=k, calib_samples=300, step=1,
                  embeddings=False)
-    Z, idx = proto._make_windows(x)
+    # fit() globally normalizes the series BEFORE windowing (default
+    # global_normalize=True), so the manual path must do the same or the
+    # calibration radius is on the raw (unnormalized) scale.
+    xn = RAFA._global_normalize(x)
+    Z, idx = proto._make_windows(xn)
     proto.ingest_series(Z, idx)
     proto._calibrate_pooled(Z, idx)  # stores results on the instance
     radius, median_s_in_r = proto._radius, proto._median_s_in_r
@@ -266,14 +274,28 @@ def test_scoring_matches_brute_force():
     expected = _brute_window_scores(Z, idx, d._k_calibrated, radius,
                                     median_s_in_r)
     # Fold window scores onto the timeline exactly as RAFA.fit does:
-    # center-join (score at window center, max-merge duplicates) +
-    # linear interpolation between centers.
+    # COVERAGE mode — each window's score is averaged over all W timesteps
+    # it covers ([start, start+W)); out[t] = mean score of the windows
+    # covering t. Uncovered tail timesteps (if any) are filled from the
+    # nearest covered neighbour.
     n = len(x)
-    centers = np.clip(idx + W // 2, 0, n - 1)
-    unique_c, inv = np.unique(centers, return_inverse=True)
-    merged = np.zeros(unique_c.size)
-    np.maximum.at(merged, inv, expected)
-    exp_tl = np.interp(np.arange(n), unique_c, merged)
+    gidx = np.asarray(idx, dtype=np.int64)
+    win_score = np.asarray(expected, dtype=np.float64)
+    total = np.zeros(n + 1)
+    count = np.zeros(n + 1)
+    np.add.at(total, gidx, win_score)
+    np.add.at(total, np.minimum(gidx + W, n), -win_score)
+    np.add.at(count, gidx, 1.0)
+    np.add.at(count, np.minimum(gidx + W, n), -1.0)
+    total = np.cumsum(total)[:n]
+    count = np.cumsum(count)[:n]
+    out = np.zeros(n)
+    covered = count > 0
+    out[covered] = total[covered] / count[covered]
+    if not covered.all():
+        idx_c = np.where(covered)[0]
+        out = np.interp(np.arange(n), idx_c, out[idx_c])
+    exp_tl = out
     got = d.decision_scores_
     diff = np.abs(got - exp_tl)
     assert diff.max() < 0.1, f"max diff {diff.max()}"

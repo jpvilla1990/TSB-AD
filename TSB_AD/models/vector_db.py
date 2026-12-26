@@ -190,7 +190,7 @@ class VectorDB:
                     result = self._collection.query(
                         n_results=k_fetch,
                         query_embeddings=Z[s:e].tolist(),
-                        include=["distances"],
+                        include=["distances", "embeddings"],
                     )
                     break
                 except RuntimeError as exc:
