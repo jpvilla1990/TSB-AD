@@ -5,8 +5,10 @@ neighbour IDs and squared L2 distances.  Distances are squared L2 as
 returned by Chroma's ``hnsw:space="l2"`` — convert at the call site:
 ``rms = sqrt(max(d2, 0) / W)``.
 
-Both ``ingest`` and ``query_batch`` receive raw window vectors in the
-same units, so no transform is applied here.
+When an ``embedding_fn`` is configured, it is applied to every window
+matrix at BOTH ingest and query time, so both sides live in the same
+embedded vector space and all distances are measured there; otherwise
+raw window vectors are stored and queried as-is.
 """
 
 from __future__ import annotations
@@ -27,13 +29,35 @@ class VectorDB:
         Persistence directory for the Chroma client.
     """
 
-    def __init__(self, path: str | None = None):
+    def __init__(self, path: str | None = None,
+                 embedding_fn: "callable | None" = None):
+        """
+        Parameters
+        ----------
+        path : str, optional
+            Persistence directory for the Chroma client.
+        embedding_fn : callable, optional
+            If provided, applied to every window matrix (ingest AND query)
+            before storage / retrieval, mapping (M, dim) raw windows ->
+            (M, E) embeddings. Ingest and query MUST share the same
+            function so both sides live in the same vector space;
+            distances are then measured in embedding space.
+        """
         db_path = path or "./vectorDatabase"
         self._client = chromadb.PersistentClient(
             path=db_path,
             settings=Settings(anonymized_telemetry=False),
         )
         self._collection = None
+        self._embedding_fn = embedding_fn
+
+    # ------------------------------------------------------------------ #
+    def _embed(self, Z: np.ndarray) -> np.ndarray:
+        """Apply the configured embedding function (or identity)."""
+        if self._embedding_fn is None:
+            return Z
+        out = self._embedding_fn(Z)
+        return np.ascontiguousarray(np.asarray(out, dtype=np.float32))
 
     # ------------------------------------------------------------------ #
     def close(self):
@@ -92,12 +116,17 @@ class VectorDB:
 
         Notes
         -----
+        If an ``embedding_fn`` was configured on this DB, it is applied to
+        every window matrix first, so the STORED vectors are the embeddings
+        (and all distances are measured in embedding space).
+
         Every row is jittered with tiny zero-mean noise (std 1e-5).  This
         jitter is to give stability to the Chroma HNSW index: exact
         duplicates and repetitive patterns can make searches fail, and the
         noise breaks those ties without measurably affecting kNN results.
         """
         Z = np.atleast_2d(np.ascontiguousarray(Z, dtype=np.float32))
+        Z = self._embed(Z)
         rng = np.random.default_rng(0)
         Z = Z + rng.normal(0.0, 1e-5, size=Z.shape).astype(np.float32)
         M = Z.shape[0]
@@ -122,7 +151,8 @@ class VectorDB:
         Parameters
         ----------
         Z : (M, W) float array
-            Raw query vectors (same units as ingest).
+            Raw query vectors (same units as ingest; embedded the same way
+            when an ``embedding_fn`` is configured).
         k_fetch : int
             Number of neighbours to retrieve.
         batch_size : int
@@ -134,6 +164,7 @@ class VectorDB:
         dists : (M, k_fetch) float array  (squared L2; NaN = missing)
         """
         Z = np.atleast_2d(np.ascontiguousarray(Z, dtype=np.float64))
+        Z = np.ascontiguousarray(self._embed(Z), dtype=np.float64)
         M = Z.shape[0]
         count = int(self._collection.count())
         if count == 0:
@@ -159,7 +190,7 @@ class VectorDB:
                     result = self._collection.query(
                         n_results=k_fetch,
                         query_embeddings=Z[s:e].tolist(),
-                        include=["distances"],
+                        include=["distances", "embeddings"],
                     )
                     break
                 except RuntimeError as exc:

@@ -51,31 +51,41 @@ def test_scores_shape_and_bounds():
 # --------------------------------------------------------------------------- #
 # 2. Calibration values vs. brute force
 # --------------------------------------------------------------------------- #
-def _knn_dist_sample(Z, k, n_calib, step=1, seed=0):
-    """kNN (squared L2) distance distribution within a sample of rows.
+def _knn_dist_sample(Z, k, n_calib, step=1):
+    """Pooled genuine kNN (squared L2) distances over a sample of rows.
 
-    Mirrors RAFA._calibrate_pooled: sample rows on a stride-W grid, full
-    pairwise matrix on the sample (diagonal -> inf; grid spacing >= W makes
-    every off-diagonal pair genuine), per-row k smallest distances.
-    ``Z`` is the exact window matrix RAFA._make_windows produces (raw,
-    strided by RAFA.step), so the row set matches the detector's.
+    Mirrors RAFA._calibrate_pooled exactly: sample rows on the
+    stride-ceil(W/step) grid (<= ``n_calib`` rows), take each sampled row's
+    ``k`` nearest neighbours over the FULL window matrix (not just the
+    sample), drop the self row and non-genuine neighbours (gidx separation
+    < W), apply RAFA's mutual within-window dedup, and pool the surviving
+    distances. ``Z`` is the exact window matrix RAFA._make_windows
+    produces (raw, strided by RAFA.step), so the row set matches.
     """
     W = Z.shape[1]
     M = Z.shape[0]
-    s = min(n_calib, M)
-    grid = np.arange(0, M, max(W // step, 1))
-    if grid.size <= s:
-        sel = grid
-    else:
-        sel = grid[np.unique(np.linspace(0, grid.size - 1, s).astype(int))]
-    s = sel.size
-    k_eff = min(k, s - 1)
-    S = Z[sel]
-    sq = (S ** 2).sum(axis=1)
-    d2 = np.maximum(sq[:, None] + sq[None, :] - 2.0 * (S @ S.T), 0.0)
-    np.fill_diagonal(d2, np.inf)  # only the self-pair is excluded (as in RAFA)
-    part = np.argpartition(d2, k_eff, axis=1)[:, :k_eff]
-    return d2[np.arange(s)[:, None], part]
+    thr = int(np.ceil(W / step))  # genuine/dedup separation in ROW units
+    grid = np.arange(0, M, thr)
+    m = min(max(n_calib, 2), grid.size)
+    sel = grid if m == grid.size else grid[np.unique(
+        np.linspace(0, grid.size - 1, m).astype(int))]
+    sq = (Z ** 2).sum(axis=1)
+    D2 = np.maximum(sq[:, None] + sq[None, :] - 2.0 * (Z @ Z.T), 0.0)
+    k_eff = min(k, M - 1)
+    rows = []
+    for j in range(sel.size):
+        q = int(sel[j])
+        d = D2[q].copy()
+        d[q] = np.inf  # Chroma never returns the self row
+        kk = np.argpartition(d, k_eff)[:k_eff]
+        cand, dd = kk, d[kk]
+        # Genuine filter AFTER the top-k fetch (as in
+        # RAFA._calibrate_pooled: top-k over ALL rows, then drop self +
+        # overlaps, then dedup) — same W separation, in row units here.
+        genuine = (cand != q) & (np.abs(cand - q) >= thr)
+        rows.append(RAFA._mutual_dedup(cand[genuine], dd[genuine], thr))
+    pooled = np.concatenate([dd for _, dd in rows if dd.size])
+    return pooled
 
 
 def test_calibration_matches_brute_force():
@@ -84,19 +94,25 @@ def test_calibration_matches_brute_force():
     n_calib = 200
     rng = np.random.default_rng(1)
     x = np.cumsum(rng.normal(0, 1, 3000))
-    # Calibration is exposed as RETURN VALUES (no stored _calib state):
-    # radius, med_dist, median_s_in_r (median in-radius count, calib rows),
-    # max_s_in_r.
+    # Calibration is stored on the instance (radius, calib_med,
+    # median_s_in_r = median in-radius count over the calibration rows).
+    # It runs against the ingested Chroma collection, so the test must
+    # mirror fit_chunk: window -> ingest -> calibrate.
+    # embeddings=False: this test validates the RAW-window distance path,
+    # so the collection must store raw windows (not Time-RCD embeddings).
     d = RAFA(slidingWindow=W, n_neighbors=k, calib_samples=n_calib)
-    Z, _ = d._make_windows(x)
-    d._calibrate_pooled(Z)  # stores results on the instance
-    radius, med_dist, median_s_in_r, _ = (
-        d._radius, d._calib_med, d._median_s_in_r, d._max_s_in_r)
+    Z, idx = d._make_windows(x)
+    d.ingest_series(Z, idx)
+    d._calibrate_pooled(Z, idx)  # stores results on the instance
+    radius, med_dist, median_s_in_r = (
+        d._radius, d._calib_med, d._median_s_in_r)
     assert radius > 0.0 and np.isfinite(radius)
     assert np.isfinite(med_dist) and med_dist >= 0.0
     assert np.isfinite(median_s_in_r) and median_s_in_r > 0.0
 
-    d2s = _knn_dist_sample(Z, k, n_calib, step=d.step)  # squared-L2, same as Chroma
+    # k = the calibrated fetch count (RAFA._k_for(M)) — the same k the
+    # calibration pooled distances over; squared-L2, same as Chroma.
+    d2s = _knn_dist_sample(Z, d._k_calibrated, n_calib, step=d.step)
     # radius = P(radius_percentile*100); default radius_percentile=0.15 -> P15
     pct = d.radius_percentile * 100
     p = float(np.percentile(d2s, pct))
@@ -181,11 +197,16 @@ def _brute_window_scores(Z, gidx, k, radius, median_count, margin=20):
     W = Z.shape[1]
     sq = (Z ** 2).sum(axis=1)
     d2 = np.maximum(sq[:, None] + sq[None, :] - 2.0 * (Z @ Z.T), 0.0)
-    k_fetch = max(k, min(k + 2 * W + margin, M))
-    if k_fetch >= M:  # argpartition kth must be < M; take all columns
-        part = np.arange(M)[:, None].repeat(M, axis=1)
-    else:
-        part = np.argpartition(d2, k_fetch, axis=1)[:, :k_fetch]
+    # Chroma caps k at the collection size and NEVER returns the self row:
+    # it yields the k_fetch nearest NON-self neighbours. Mirror that exactly
+    # (self -> inf, then top k_fetch) so the reference candidate pool is
+    # identical to the detector's — k_fetch non-self candidates, not k_fetch
+    # minus one (argpartition over the full matrix would otherwise include
+    # the self row and drop one genuine slot).
+    k_fetch = min(k, M - 1)
+    d2s = d2.copy()
+    np.fill_diagonal(d2s, np.inf)
+    part = np.argpartition(d2s, k_fetch, axis=1)[:, :k_fetch]
     cand = part
     cdist = d2[np.arange(M)[:, None], part]
     s_in_r = np.zeros(M)
@@ -233,22 +254,46 @@ def test_scoring_matches_brute_force():
     # per-chunk window set is exactly this): radius + median in-radius
     # count over the calibration rows (the scoring baseline).
     # step=1: the brute-force reference below builds stride-1 windows.
+    # embeddings=False on both: brute-force reference uses raw windows, so
+    # the collection must store raw windows (not Time-RCD embeddings).
     proto = RAFA(slidingWindow=W, n_neighbors=k, calib_samples=300, step=1)
-    Z, idx = proto._make_windows(x)
-    proto._calibrate_pooled(Z)  # stores results on the instance
+    # fit() globally normalizes the series BEFORE windowing (default
+    # global_normalize=True), so the manual path must do the same or the
+    # calibration radius is on the raw (unnormalized) scale.
+    xn = RAFA._global_normalize(x)
+    Z, idx = proto._make_windows(xn)
+    proto.ingest_series(Z, idx)
+    proto._calibrate_pooled(Z, idx)  # stores results on the instance
     radius, median_s_in_r = proto._radius, proto._median_s_in_r
     d = RAFA(slidingWindow=W, n_neighbors=k, calib_samples=300, step=1,
-             use_knn_distance=False).fit(x)
-    expected = _brute_window_scores(Z, idx, k, radius, median_s_in_r)
+             use_distance_in_radius=False).fit(x)
+    # k = the calibrated fetch count (RAFA._k_for(M)): the SAME k the
+    # detector's scoring path used to fetch candidates.
+    expected = _brute_window_scores(Z, idx, d._k_calibrated, radius,
+                                    median_s_in_r)
     # Fold window scores onto the timeline exactly as RAFA.fit does:
-    # center-join (score at window center, max-merge duplicates) +
-    # linear interpolation between centers.
+    # COVERAGE mode — each window's score is averaged over all W timesteps
+    # it covers ([start, start+W)); out[t] = mean score of the windows
+    # covering t. Uncovered tail timesteps (if any) are filled from the
+    # nearest covered neighbour.
     n = len(x)
-    centers = np.clip(idx + W // 2, 0, n - 1)
-    unique_c, inv = np.unique(centers, return_inverse=True)
-    merged = np.zeros(unique_c.size)
-    np.maximum.at(merged, inv, expected)
-    exp_tl = np.interp(np.arange(n), unique_c, merged)
+    gidx = np.asarray(idx, dtype=np.int64)
+    win_score = np.asarray(expected, dtype=np.float64)
+    total = np.zeros(n + 1)
+    count = np.zeros(n + 1)
+    np.add.at(total, gidx, win_score)
+    np.add.at(total, np.minimum(gidx + W, n), -win_score)
+    np.add.at(count, gidx, 1.0)
+    np.add.at(count, np.minimum(gidx + W, n), -1.0)
+    total = np.cumsum(total)[:n]
+    count = np.cumsum(count)[:n]
+    out = np.zeros(n)
+    covered = count > 0
+    out[covered] = total[covered] / count[covered]
+    if not covered.all():
+        idx_c = np.where(covered)[0]
+        out = np.interp(np.arange(n), idx_c, out[idx_c])
+    exp_tl = out
     got = d.decision_scores_
     diff = np.abs(got - exp_tl)
     assert diff.max() < 0.1, f"max diff {diff.max()}"

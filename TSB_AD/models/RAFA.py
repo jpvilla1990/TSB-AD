@@ -19,22 +19,34 @@ Calibration (fit time)
 
 Scoring
 -------
-For every window, fetch enough candidates from HNSW to survive
-same-series overlap filtering (``|dt| < W`` excluded), then use **all**
-remaining genuine neighbours:
-
-    count   = # genuine neighbours within radius
-    score   = max(0, 1 - count / median_s_in_r)       # ReLU: score in [0, 1]
-
-    median_s_in_r is the MEDIAN in-radius count measured on the CALIBRATION
-    rows (calibration data — never aggregated over the inference set).
-
-    score = 0  -> as many neighbours as the calibration median (normal)
-    score > 0  -> fewer neighbours than the calibration median (anomalous)
-    score = 1  -> no genuine neighbour within radius
-
-``decision_scores_`` uses the higher-is-more-anomalous convention
+The score of every window is the MEAN of the enabled score components
+(see ``use_density``, ``use_distance_in_radius``, ``use_knn_dist`` in
+:meth:`RAFA.__init__`; at least one is always active).  All components
+share one calibration pass (baselines measured on calibration data, never
+on the inference set) and use the higher-is-more-anomalous convention
 (expected by the benchmark metrics).
+
+- ``use_density`` — relative in-radius NEAR-NEIGHBOUR COUNT DEFICIT.
+  For every window, fetch enough candidates from HNSW to survive
+  same-series overlap filtering (``|dt| < W`` excluded), then use **all**
+  remaining genuine neighbours:
+
+      count = # genuine neighbours within radius
+      score = max(0, 1 - count / median_s_in_r)       # ReLU: score in [0, 1]
+
+  ``median_s_in_r`` is the MEDIAN in-radius count measured on the
+  CALIBRATION rows (calibration data — never aggregated over the
+  inference set).  Normal windows keep about the calibration median
+  (score ~ 0); anomalous windows have FEWER (score = 1 when no genuine
+  neighbour falls in the radius).
+
+- ``use_distance_in_radius`` — relative inflation of the MEDIAN distance
+  of the in-radius neighbours vs. the calibration median of that
+  statistic (``med_dist / _calib_med - 1``), clipped to [0, 1].
+
+- ``use_knn_dist`` — relative inflation of the MEAN distance to the
+  nearest-`knn_k` genuine neighbours (no radius restriction) vs. the
+  calibration median in-radius distance, clipped to [0, 1].
 
 Notes
 -----
@@ -45,6 +57,7 @@ Notes
 
 from __future__ import annotations
 
+import csv
 import os
 import shutil
 import tempfile
@@ -93,14 +106,45 @@ class RAFA(BaseDetector):
     contamination : float
         Passed to BaseDetector for API compatibility; unused (the metric
         layer sweeps thresholds).
+    global_normalize : bool
+        If True (default), the whole series is z-scored per feature
+        (global mean/std) before windowing, so every window — at ingest
+        AND scoring time — sees globally-normalized values. If False,
+        windows keep the original raw amplitudes.
+    use_density : bool
+        Enable the density component: ReLU(1 - count_in_radius /
+        median_count_in_radius). Default True.
+    use_distance_in_radius : bool
+        Enable the in-radius distance component:
+        clip(median_dist_in_radius / calib_median_dist - 1, 0, 1).
+        Default False.
+    use_knn_dist : bool
+        Enable the kNN-distance component:
+        clip(mean_dist_to_all_neighbours / calib_median_dist - 1, 0, 1),
+        where the mean is over the window's nearest-``knn_k`` genuine
+        neighbours (no radius restriction) and the baseline is the
+        calibration median in-radius distance. Default False.
+    knn_k : int
+        Number of nearest genuine neighbours whose distances are
+        averaged for the ``use_knn_dist`` component (default 50).
+
+        The final score is the MEAN of the enabled components; if all
+        three are disabled, density is re-enabled so a run never degrades.
     """
 
     def __init__(self, slidingWindow=100, n_neighbors=100,
                  radius_percentile=0.15, calib_samples=1000,
                  margin=20, k_min=200, step=25, n_jobs=1, contamination=0.1,
-                 use_density=True, use_knn_distance=False,
-                 chunk_size=None, debug_csv=None):
+                 use_density=True, use_distance_in_radius=False,
+                 use_knn_dist=False, knn_k=50,
+                 chunk_size=None, debug_csv=None,
+                 global_normalize=True):
         super().__init__(contamination=contamination)
+        # Default ON: z-score the WHOLE series (global mean/std per feature)
+        # before windowing, so every window — at ingest AND scoring time —
+        # sees globally-normalized values. Set False to restore the original
+        # raw-amplitude behaviour.
+        self.global_normalize = bool(global_normalize)
         # Optional debug dump: if set to a path, append one row per scored
         # series (n_samples, n_windows, k_inference) to that CSV.
         self.debug_csv = debug_csv
@@ -110,12 +154,17 @@ class RAFA(BaseDetector):
         self._last_s_in_r = None
         self._last_med_dist = None
         # Score toggles: final score = mean of the enabled components.
-        #   use_density       -> ReLU(1 - count_in_radius / median_count_in_radius)
-        #   use_knn_distance  -> max(0, median_dist_in_radius / calib_median_dist - 1)  # [0, +inf)
-        # (if both are off we fall back to density so a run never degrades)
+        #   use_density            -> ReLU(1 - count_in_radius / median_count_in_radius)
+        #   use_distance_in_radius -> clip(median_dist_in_radius / calib_median_dist - 1, 0, 1)
+        #   use_knn_dist           -> clip(mean_dist_to_nearest_knn_k / calib_median_dist - 1, 0, 1)
+        # (if all are off we fall back to density so a run never degrades)
         self.use_density = bool(use_density)
-        self.use_knn_distance = bool(use_knn_distance)
-        if not (self.use_density or self.use_knn_distance):
+        self.use_distance_in_radius = bool(use_distance_in_radius)
+        self.use_knn_dist = bool(use_knn_dist)
+        # Number of nearest genuine neighbours averaged into the
+        # kNN-all-distance score (use_knn_dist).
+        self.knn_k = max(1, int(knn_k))
+        if not (self.use_density or self.use_distance_in_radius or self.use_knn_dist):
             self.use_density = True
         self.slidingWindow = int(slidingWindow)
         self.n_neighbors = int(n_neighbors)
@@ -346,6 +395,11 @@ class RAFA(BaseDetector):
         # genuine neighbours (kNN-distance score); rows with no genuine
         # neighbour keep the radius itself (max in-radius distance).
         resolved = np.zeros(M, dtype=bool)
+        # ALL-neighbour average distance (kNN-average-distance score):
+        # mean distance over the FULL deduped genuine candidate set of the
+        # row (no radius restriction). Rows with no genuine neighbour keep
+        # NaN -> treated as maximally anomalous below.
+        mean_dist_all = np.full(M, np.nan)
         best = {}  # row -> (cand, d): last successful Chroma candidates for
         # rows awaiting a larger-k re-query (top-k truncated inside radius)
         dall = {}  # row -> full genuine d_knn array of its LAST fetch (debug)
@@ -385,6 +439,11 @@ class RAFA(BaseDetector):
                     resolved[i] = True
                     best.pop(i, None)
                     continue
+                # kNN-average-distance score: mean over the NEAREST knn_k
+                # genuine candidates (Chroma returns them distance-ordered,
+                # so the first knn_k entries are its nearest neighbours) —
+                # no radius restriction, no dedup.
+                mean_dist_all[i] = float(d[:self.knn_k].mean()) if d.size else np.nan
                 in_r = d <= radius
                 if not in_r.any():
                     # Isolated row: no genuine neighbour in radius.
@@ -436,7 +495,7 @@ class RAFA(BaseDetector):
             self._last_d_all = np.concatenate(list(dall.values()))
         else:
             self._last_d_all = np.zeros(0, dtype=np.float64)
-        return s_in_r, med_dist  # combined into the score in fit()
+        return s_in_r, med_dist, mean_dist_all  # combined into the score in fit()
 
     # ------------------------------------------------------------------ #
     def _score_all_windows(self, Z, gidx):
@@ -457,21 +516,42 @@ class RAFA(BaseDetector):
         """
         if self._db is None or self._radius is None:
             raise RuntimeError("fit() must be called before scoring.")
-        s_in_r, med_dist = self._score_windows(Z, self._radius, gidx)
+        s_in_r, med_dist, mean_dist_all = self._score_windows(Z, self._radius, gidx)
         self._last_s_in_r = s_in_r
         self._last_med_dist = med_dist
+        self._last_mean_dist_all = mean_dist_all
         avg = self._median_s_in_r
         if avg < 1e-12:
             dens_score = np.ones_like(s_in_r)
         else:
             dens_score = np.maximum(1.0 - s_in_r / avg, 0.0)
         dens_score = np.where(np.isfinite(dens_score), dens_score, 1.0)
-        # kNN-distance score: relative median-distance inflation, clipped to [0, 1].
+        # In-radius distance score (use_distance_in_radius): relative
+        # median-distance inflation, clipped to [0, 1].
         dist_score = np.clip(med_dist / self._calib_med - 1.0, 0.0, 1.0)
         dist_score = np.where(np.isfinite(dist_score), dist_score, 1.0)
+        # kNN-distance score (use_knn_dist): relative inflation of the MEAN
+        # distance to the nearest-knn_k genuine neighbours (no radius
+        # restriction) vs. the calibration median in-radius distance.
+        knn_dist_score = np.clip(mean_dist_all / self._calib_med - 1.0, 0.0, 1.0)
+        knn_dist_score = np.where(np.isfinite(knn_dist_score), knn_dist_score, 1.0)
         parts = [p for p, on in ((dens_score, self.use_density),
-                                 (dist_score, self.use_knn_distance)) if on]
+                                 (dist_score, self.use_distance_in_radius),
+                                 (knn_dist_score, self.use_knn_dist)) if on]
         return np.mean(parts, axis=0)
+
+    @staticmethod
+    def _global_normalize(X):
+        """Z-score the WHOLE series per feature (global mean/std).
+
+        Applied once in :meth:`fit` before windowing, so ingest and scoring
+        both operate on globally-normalized windows (relative amplitudes
+        within a series are preserved; absolute scale is removed).
+        """
+        mu = X.mean(axis=0, keepdims=True)
+        sd = X.std(axis=0, keepdims=True)
+        sd = np.where(sd < 1e-12, 1.0, sd)
+        return (X - mu) / sd
 
     # ------------------------------------------------------------------ #
     def fit(self, X):
@@ -498,6 +578,8 @@ class RAFA(BaseDetector):
         elif X.ndim != 2:
             raise ValueError(f"X must be 1D (n,) or 2D (n, d); got shape {X.shape}")
         n = X.shape[0]
+        if self.global_normalize:
+            X = self._global_normalize(X)
         if self.chunk_size is None:
             self.decision_scores_ = self.fit_chunk(X)
         else:
@@ -555,14 +637,13 @@ class RAFA(BaseDetector):
             self.close()  # release the DB regardless of scoring outcome
         # ---- 5) optional debug row -------------------------------------- #
         if self.debug_csv:
-            import csv, os as _os
             s = getattr(self, '_last_s_in_r', None)
             fin = np.isfinite(s) if s is not None else None
             d_all = np.asarray(getattr(self, '_last_d_all', None),
                                dtype=np.float64)
             if d_all.size:
                 d_all = d_all[np.isfinite(d_all)]
-            new = not _os.path.exists(self.debug_csv)
+            new = not os.path.exists(self.debug_csv)
             with open(self.debug_csv, 'a', newline='') as f:
                 w = csv.writer(f)
                 if new:
@@ -571,7 +652,7 @@ class RAFA(BaseDetector):
                                 'radius_percentile', 'radius',
                                 'median_s_in_r', 's_in_r_min', 's_in_r_max',
                                 'd_knn_min', 'd_knn_max', 'd_knn_mean',
-                                'median_dist'])
+                                'median_dist', 'mean_dist_all'])
                 w.writerow([self.debug_label, int(n), int(Z.shape[0]),
                             int(self._last_k_fetch),
                             int(self._last_k_used or 0),
@@ -583,12 +664,22 @@ class RAFA(BaseDetector):
                             float(d_all.min()) if d_all.size else '',
                             float(d_all.max()) if d_all.size else '',
                             float(d_all.mean()) if d_all.size else '',
-                            self._fmt_med_dist()])
+                            self._fmt_med_dist(),
+                            self._fmt_mean_dist_all()])
         return self._fold_timeline(n, gidx, win_score)
 
     def _fmt_med_dist(self):
         """Median per-window median-distance for the last series (debug)."""
         d = getattr(self, '_last_med_dist', None)
+        if d is None:
+            return ''
+        d = np.asarray(d)
+        d = d[np.isfinite(d)]
+        return float(np.median(d)) if d.size else ''
+
+    def _fmt_mean_dist_all(self):
+        """Median per-window mean-distance-to-all-neighbours (debug)."""
+        d = getattr(self, '_last_mean_dist_all', None)
         if d is None:
             return ''
         d = np.asarray(d)
@@ -622,10 +713,11 @@ class RAFA(BaseDetector):
     def _fold_timeline(self, n, gidx, win_score):
         """Fold per-window scores back onto the series timeline.
 
-        Each window's score is placed at its CENTER (start + W//2); the
-        remaining timesteps are filled by linear interpolation, and the
-        two ends of the series are constant-padded with the first/last
-        center score. Colliding centers are merged with the MAX score.
+        COVERAGE mode (current): each window's score is averaged over ALL
+        W timesteps it covers ([start, start+W)); out[t] = mean score of
+        the windows covering t. Timesteps no window covers (only possible
+        in the last partial step) are filled from the nearest covered
+        neighbour.
 
         Parameters
         ----------
@@ -643,11 +735,42 @@ class RAFA(BaseDetector):
         """
         gidx = np.asarray(gidx, dtype=np.int64)
         win_score = np.asarray(win_score, dtype=np.float64)
-        centers = np.clip(gidx + self.slidingWindow // 2, 0, n - 1)
-        unique_c, inv = np.unique(centers, return_inverse=True)
-        merged = np.zeros(unique_c.size, dtype=np.float64)
-        np.maximum.at(merged, inv, win_score)
-        return np.interp(np.arange(n), unique_c, merged)
+        W = self.slidingWindow
+
+        # Difference arrays: window j adds its score to [gidx[j], gidx[j] + W)
+        total = np.zeros(n + 1)
+        count = np.zeros(n + 1)
+        np.add.at(total, gidx, win_score)
+        np.add.at(total, np.minimum(gidx + W, n), -win_score)
+        np.add.at(count, gidx, 1.0)
+        np.add.at(count, np.minimum(gidx + W, n), -1.0)
+
+        total = np.cumsum(total)[:n]
+        count = np.cumsum(count)[:n]
+
+        # Timesteps not covered by any window (possible tail gap when
+        # (n - W) % step != 0): fill from the nearest covered neighbour.
+        out = np.zeros(n)
+        covered = count > 0
+        out[covered] = total[covered] / count[covered]
+        if not covered.all():
+            idx_c = np.where(covered)[0]
+            out = np.interp(np.arange(n), idx_c, out[idx_c])
+        return out
+
+    # ------------------------------------------------------------------ #
+    # REVERT NOTE: the previous CENTER-placement implementation is
+    # preserved verbatim below. To revert, replace the body of
+    # _fold_timeline above with these lines (and delete this block):
+    #
+    #     gidx = np.asarray(gidx, dtype=np.int64)
+    #     win_score = np.asarray(win_score, dtype=np.float64)
+    #     centers = np.clip(gidx + self.slidingWindow // 2, 0, n - 1)
+    #     unique_c, inv = np.unique(centers, return_inverse=True)
+    #     merged = np.zeros(unique_c.size, dtype=np.float64)
+    #     np.maximum.at(merged, inv, win_score)
+    #     return np.interp(np.arange(n), unique_c, merged)
+    # ------------------------------------------------------------------ #
 
     # ------------------------------------------------------------------ #
     def decision_function(self, X=None):

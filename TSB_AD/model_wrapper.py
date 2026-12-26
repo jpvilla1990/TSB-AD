@@ -7,7 +7,7 @@ from sklearn.preprocessing import MinMaxScaler
 from .utils.slidingWindows import find_length_rank
 
 Unsupervise_AD_Pool = ['FFT', 'SR', 'NORMA', 'Series2Graph', 'Sub_IForest', 'IForest', 'LOF', 'Sub_LOF', 'POLY', 'MatrixProfile', 'Sub_PCA', 'PCA', 'HBOS',
-                        'Sub_HBOS', 'KNN', 'Sub_KNN','KMeansAD', 'KMeansAD_U', 'KShapeAD', 'COPOD', 'CBLOF', 'COF', 'EIF', 'RobustPCA', 'MMPAD', 'Lag_Llama', 'TimesFM', 'Chronos', 'MOMENT_ZS', 'TSPulse_ZS', 'Time_RCD', 'HSF_U', 'HSF_Causal', 'RAFA_densityonly', 'RAFA_distanceonly', 'RAFA_both']
+                        'Sub_HBOS', 'KNN', 'Sub_KNN','KMeansAD', 'KMeansAD_U', 'KShapeAD', 'COPOD', 'CBLOF', 'COF', 'EIF', 'RobustPCA', 'MMPAD', 'Lag_Llama', 'TimesFM', 'Chronos', 'MOMENT_ZS', 'TSPulse_ZS', 'Time_RCD', 'HSF_U', 'HSF_Causal', 'RAFA_density_only', 'RAFA_distance_in_radius_only', 'RAFA_all', 'RAFA_knn_only', 'RAFA_dd']
 Semisupervise_AD_Pool = ['Left_STAMPi', 'SAND', 'MCD', 'Sub_MCD', 'OCSVM', 'Sub_OCSVM', 'AutoEncoder', 'CNN', 'LSTMAD', 'TranAD', 'USAD', 'OmniAnomaly', 'PatchTST',
                         'AnomalyTransformer', 'TimesNet', 'FITS', 'Donut', 'OFA', 'MOMENT_FT', 'M2N2', 'TSPulse_FT', 'xLSTMAD', 'CHARM', 'StreamVAE', 'HSF', 'PaAno_PAI', 'SHADE', 'TimeRCD_MAFT', 'AxonAD', 'VERITY_AD', 'Syntropic']
 
@@ -219,21 +219,25 @@ def run_KNN(data, slidingWindow=1, n_neighbors=10, method='largest', n_jobs=1):
     score = clf.decision_scores_
     return score.ravel()
 
-def run_RAFA_densityonly(data, slidingWindow=100, n_neighbors=100,
+def run_RAFA_density_only(data, slidingWindow=100, n_neighbors=100,
                     radius_percentile=0.15, calib_samples=1000,
                     margin=20, k_min=200, chunk_size=None, step=25, n_jobs=1, contamination=0.1,
-                    use_density=True, use_knn_distance=False,
+                    use_density=True, use_distance_in_radius=False, use_knn_dist=False,
+                    global_normalize=True,
                     debug_csv=None, debug_label=''):
     """RAFA (raw windows, w=100, P15 radius) with DENSITY score only by default:
     score = ReLU(1 - count_in_radius / median_count_in_radius).
-    use_density / use_knn_distance may be overridden via HP_list."""
+    embeddings is OFF by default (raw-window behaviour).
+    use_density / use_distance_in_radius / use_knn_dist may be overridden via HP_list."""
     from .models.RAFA import RAFA
     clf = RAFA(slidingWindow=slidingWindow, n_neighbors=n_neighbors,
                  radius_percentile=radius_percentile,
                  calib_samples=calib_samples, margin=margin, k_min=k_min,
                  chunk_size=chunk_size,
                  step=step, n_jobs=n_jobs, contamination=contamination,
-                 use_density=use_density, use_knn_distance=use_knn_distance,
+                 use_density=use_density, use_distance_in_radius=use_distance_in_radius,
+                 use_knn_dist=use_knn_dist,
+                 global_normalize=global_normalize,
                  debug_csv=debug_csv)
     clf.debug_label = debug_label
     try:
@@ -242,21 +246,25 @@ def run_RAFA_densityonly(data, slidingWindow=100, n_neighbors=100,
     finally:
         clf.close()
 
-def run_RAFA_distanceonly(data, slidingWindow=100, n_neighbors=100,
+def run_RAFA_distance_in_radius_only(data, slidingWindow=100, n_neighbors=100,
                     radius_percentile=0.15, calib_samples=1000,
                     margin=20, k_min=200, chunk_size=None, step=25, n_jobs=1, contamination=0.1,
-                    use_density=False, use_knn_distance=True,
+                    use_density=False, use_distance_in_radius=True, use_knn_dist=False,
+                    global_normalize=True,
                     debug_csv=None, debug_label=''):
     """RAFA (raw windows, w=100, P15 radius) with kNN-DISTANCE score only by default:
     score = ReLU(median in-radius distance / median calibration in-radius
-    distance - 1). use_density / use_knn_distance may be overridden via HP_list."""
+    distance - 1). embeddings is OFF by default (raw-window behaviour).
+    use_density / use_distance_in_radius / use_knn_dist may be overridden via HP_list."""
     from .models.RAFA import RAFA
     clf = RAFA(slidingWindow=slidingWindow, n_neighbors=n_neighbors,
                  radius_percentile=radius_percentile,
                  calib_samples=calib_samples, margin=margin, k_min=k_min,
                  chunk_size=chunk_size,
                  step=step, n_jobs=n_jobs, contamination=contamination,
-                 use_density=use_density, use_knn_distance=use_knn_distance,
+                 use_density=use_density, use_distance_in_radius=use_distance_in_radius,
+                 use_knn_dist=use_knn_dist,
+                 global_normalize=global_normalize,
                  debug_csv=debug_csv)
     clf.debug_label = debug_label
     try:
@@ -265,21 +273,81 @@ def run_RAFA_distanceonly(data, slidingWindow=100, n_neighbors=100,
     finally:
         clf.close()
 
-def run_RAFA_both(data, slidingWindow=100, n_neighbors=100,
+def run_RAFA_all(data, slidingWindow=100, n_neighbors=100,
                     radius_percentile=0.15, calib_samples=1000,
                     margin=20, k_min=200, chunk_size=None, step=25, n_jobs=1, contamination=0.1,
-                    use_density=True, use_knn_distance=True,
+                    use_density=True, use_distance_in_radius=True, use_knn_dist=False,
+                    global_normalize=True,
                     debug_csv=None, debug_label=''):
-    """RAFA (raw windows, w=100, P15 radius) with BOTH scores enabled by default:
-    final score = mean(density, knn-distance).
-    use_density / use_knn_distance may be overridden via HP_list."""
+    """RAFA with RAW windows (NO embeddings, original RAFA behaviour),
+    w=100, BOTH scores enabled:
+    final score = mean(density, knn-distance) on raw z-scored windows.
+    If use_knn_dist is enabled (via HP_list) a third term is added:
+    relative inflation of the MEAN kNN distance to ALL neighbours (no
+    radius restriction) vs. its calibration median.
+    use_density / use_distance_in_radius / use_knn_dist may be overridden via HP_list."""
     from .models.RAFA import RAFA
     clf = RAFA(slidingWindow=slidingWindow, n_neighbors=n_neighbors,
                  radius_percentile=radius_percentile,
                  calib_samples=calib_samples, margin=margin, k_min=k_min,
                  chunk_size=chunk_size,
                  step=step, n_jobs=n_jobs, contamination=contamination,
-                 use_density=use_density, use_knn_distance=use_knn_distance,
+                 use_density=use_density, use_distance_in_radius=use_distance_in_radius,
+                 use_knn_dist=use_knn_dist,
+                 global_normalize=global_normalize,
+                 debug_csv=debug_csv)
+    clf.debug_label = debug_label
+    try:
+        clf.fit(data)
+        return clf.decision_scores_.ravel()
+    finally:
+        clf.close()
+
+def run_RAFA_knn_only(data, slidingWindow=100, n_neighbors=100,
+                    radius_percentile=0.15, calib_samples=1000,
+                    margin=20, k_min=200, chunk_size=None, step=25, n_jobs=1, contamination=0.1,
+                    use_density=False, use_distance_in_radius=False, use_knn_dist=True,
+                    global_normalize=True,
+                    debug_csv=None, debug_label=''):
+    """RAFA (raw windows, w=100, P15 radius) with the kNN-AVERAGE-DISTANCE
+    score only: mean distance to the NEAREST 50 genuine neighbours, divided
+    by the calibration median of that statistic, clipped to [0, 1].
+    embeddings is OFF by default (raw-window behaviour)."""
+    from .models.RAFA import RAFA
+    clf = RAFA(slidingWindow=slidingWindow, n_neighbors=n_neighbors,
+                 radius_percentile=radius_percentile,
+                 calib_samples=calib_samples, margin=margin, k_min=k_min,
+                 chunk_size=chunk_size,
+                 step=step, n_jobs=n_jobs, contamination=contamination,
+                 use_density=use_density, use_distance_in_radius=use_distance_in_radius,
+                 use_knn_dist=use_knn_dist,
+                 global_normalize=global_normalize,
+                 debug_csv=debug_csv)
+    clf.debug_label = debug_label
+    try:
+        clf.fit(data)
+        return clf.decision_scores_.ravel()
+    finally:
+        clf.close()
+
+def run_RAFA_dd(data, slidingWindow=100, n_neighbors=100,
+                    radius_percentile=0.15, calib_samples=1000,
+                    margin=20, k_min=200, chunk_size=None, step=25, n_jobs=1, contamination=0.1,
+                    use_density=True, use_distance_in_radius=True, use_knn_dist=False,
+                    global_normalize=True,
+                    debug_csv=None, debug_label=''):
+    """RAFA (raw windows, w=100) with DENSITY + kNN-DISTANCE scores only (NO knn term):
+    final score = mean(density, knn-median-distance).
+    embeddings is OFF (raw-window behaviour)."""
+    from .models.RAFA import RAFA
+    clf = RAFA(slidingWindow=slidingWindow, n_neighbors=n_neighbors,
+                 radius_percentile=radius_percentile,
+                 calib_samples=calib_samples, margin=margin, k_min=k_min,
+                 chunk_size=chunk_size,
+                 step=step, n_jobs=n_jobs, contamination=contamination,
+                 use_density=use_density, use_distance_in_radius=use_distance_in_radius,
+                 use_knn_dist=use_knn_dist,
+                 global_normalize=global_normalize,
                  debug_csv=debug_csv)
     clf.debug_label = debug_label
     try:
