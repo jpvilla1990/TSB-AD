@@ -45,7 +45,7 @@ on the inference set) and use the higher-is-more-anomalous convention
   statistic (``med_dist / _calib_med - 1``), clipped to [0, 1].
 
 - ``use_knn_dist`` — relative inflation of the MEAN distance to the
-  nearest-50 genuine neighbours (no radius restriction) vs. the
+  nearest-`knn_k` genuine neighbours (no radius restriction) vs. the
   calibration median in-radius distance, clipped to [0, 1].
 
 Notes
@@ -121,9 +121,12 @@ class RAFA(BaseDetector):
     use_knn_dist : bool
         Enable the kNN-distance component:
         clip(mean_dist_to_all_neighbours / calib_median_dist - 1, 0, 1),
-        where the mean is over the window's nearest-50 genuine
+        where the mean is over the window's nearest-``knn_k`` genuine
         neighbours (no radius restriction) and the baseline is the
         calibration median in-radius distance. Default False.
+    knn_k : int
+        Number of nearest genuine neighbours whose distances are
+        averaged for the ``use_knn_dist`` component (default 50).
 
         The final score is the MEAN of the enabled components; if all
         three are disabled, density is re-enabled so a run never degrades.
@@ -133,7 +136,7 @@ class RAFA(BaseDetector):
                  radius_percentile=0.15, calib_samples=1000,
                  margin=20, k_min=200, step=25, n_jobs=1, contamination=0.1,
                  use_density=True, use_distance_in_radius=False,
-                 use_knn_dist=False,
+                 use_knn_dist=False, knn_k=50,
                  chunk_size=None, debug_csv=None,
                  global_normalize=True):
         super().__init__(contamination=contamination)
@@ -153,11 +156,14 @@ class RAFA(BaseDetector):
         # Score toggles: final score = mean of the enabled components.
         #   use_density            -> ReLU(1 - count_in_radius / median_count_in_radius)
         #   use_distance_in_radius -> clip(median_dist_in_radius / calib_median_dist - 1, 0, 1)
-        #   use_knn_dist           -> clip(mean_dist_to_nearest_50 / calib_median_dist - 1, 0, 1)
+        #   use_knn_dist           -> clip(mean_dist_to_nearest_knn_k / calib_median_dist - 1, 0, 1)
         # (if all are off we fall back to density so a run never degrades)
         self.use_density = bool(use_density)
         self.use_distance_in_radius = bool(use_distance_in_radius)
         self.use_knn_dist = bool(use_knn_dist)
+        # Number of nearest genuine neighbours averaged into the
+        # kNN-all-distance score (use_knn_dist).
+        self.knn_k = max(1, int(knn_k))
         if not (self.use_density or self.use_distance_in_radius or self.use_knn_dist):
             self.use_density = True
         self.slidingWindow = int(slidingWindow)
@@ -433,11 +439,11 @@ class RAFA(BaseDetector):
                     resolved[i] = True
                     best.pop(i, None)
                     continue
-                # kNN-average-distance score: mean over the NEAREST 50
+                # kNN-average-distance score: mean over the NEAREST knn_k
                 # genuine candidates (Chroma returns them distance-ordered,
-                # so the first 50 entries are the 50 nearest neighbours) —
+                # so the first knn_k entries are its nearest neighbours) —
                 # no radius restriction, no dedup.
-                mean_dist_all[i] = float(d[:50].mean()) if d.size else np.nan
+                mean_dist_all[i] = float(d[:self.knn_k].mean()) if d.size else np.nan
                 in_r = d <= radius
                 if not in_r.any():
                     # Isolated row: no genuine neighbour in radius.
@@ -525,7 +531,7 @@ class RAFA(BaseDetector):
         dist_score = np.clip(med_dist / self._calib_med - 1.0, 0.0, 1.0)
         dist_score = np.where(np.isfinite(dist_score), dist_score, 1.0)
         # kNN-distance score (use_knn_dist): relative inflation of the MEAN
-        # distance to the nearest-50 genuine neighbours (no radius
+        # distance to the nearest-knn_k genuine neighbours (no radius
         # restriction) vs. the calibration median in-radius distance.
         knn_dist_score = np.clip(mean_dist_all / self._calib_med - 1.0, 0.0, 1.0)
         knn_dist_score = np.where(np.isfinite(knn_dist_score), knn_dist_score, 1.0)
