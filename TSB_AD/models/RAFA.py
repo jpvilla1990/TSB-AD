@@ -19,22 +19,34 @@ Calibration (fit time)
 
 Scoring
 -------
-For every window, fetch enough candidates from HNSW to survive
-same-series overlap filtering (``|dt| < W`` excluded), then use **all**
-remaining genuine neighbours:
-
-    count   = # genuine neighbours within radius
-    score   = max(0, 1 - count / median_s_in_r)       # ReLU: score in [0, 1]
-
-    median_s_in_r is the MEDIAN in-radius count measured on the CALIBRATION
-    rows (calibration data — never aggregated over the inference set).
-
-    score = 0  -> as many neighbours as the calibration median (normal)
-    score > 0  -> fewer neighbours than the calibration median (anomalous)
-    score = 1  -> no genuine neighbour within radius
-
-``decision_scores_`` uses the higher-is-more-anomalous convention
+The score of every window is the MEAN of the enabled score components
+(see ``use_density``, ``use_distance_in_radius``, ``use_knn_dist`` in
+:meth:`RAFA.__init__`; at least one is always active).  All components
+share one calibration pass (baselines measured on calibration data, never
+on the inference set) and use the higher-is-more-anomalous convention
 (expected by the benchmark metrics).
+
+- ``use_density`` — relative in-radius NEAR-NEIGHBOUR COUNT DEFICIT.
+  For every window, fetch enough candidates from HNSW to survive
+  same-series overlap filtering (``|dt| < W`` excluded), then use **all**
+  remaining genuine neighbours:
+
+      count = # genuine neighbours within radius
+      score = max(0, 1 - count / median_s_in_r)       # ReLU: score in [0, 1]
+
+  ``median_s_in_r`` is the MEDIAN in-radius count measured on the
+  CALIBRATION rows (calibration data — never aggregated over the
+  inference set).  Normal windows keep about the calibration median
+  (score ~ 0); anomalous windows have FEWER (score = 1 when no genuine
+  neighbour falls in the radius).
+
+- ``use_distance_in_radius`` — relative inflation of the MEDIAN distance
+  of the in-radius neighbours vs. the calibration median of that
+  statistic (``med_dist / _calib_med - 1``), clipped to [0, 1].
+
+- ``use_knn_dist`` — relative inflation of the MEAN distance to the
+  nearest-50 genuine neighbours (no radius restriction) vs. the
+  calibration median in-radius distance, clipped to [0, 1].
 
 Notes
 -----
@@ -52,7 +64,6 @@ import tempfile
 
 import numpy as np
 
-from .FT import FT
 from .base import BaseDetector
 from .vector_db import VectorDB
 
@@ -100,50 +111,37 @@ class RAFA(BaseDetector):
         (global mean/std) before windowing, so every window — at ingest
         AND scoring time — sees globally-normalized values. If False,
         windows keep the original raw amplitudes.
-    embeddings : bool
-        If True (opt-in), every window is first transformed by the
-        embedding model given in ``embeddings_model`` (managed by an
-        :class:`FT` object, see ``self.ft``); the transform is applied by
-        the vector DB (via ``embedding_fn``) at BOTH ingest and query
-        time, so all distances are measured in the embedding space. If
-        False (default), windows are the raw series values (original RAFA
-        behaviour).
-    embeddings_model : str
-        Name of the embedding backend used when ``embeddings=True``
-        (default ``"times_rcd"``). Must be one of ``FT.VALID_MODELS``;
-        any other name raises ``ValueError`` at construction time.
+    use_density : bool
+        Enable the density component: ReLU(1 - count_in_radius /
+        median_count_in_radius). Default True.
+    use_distance_in_radius : bool
+        Enable the in-radius distance component:
+        clip(median_dist_in_radius / calib_median_dist - 1, 0, 1).
+        Default False.
+    use_knn_dist : bool
+        Enable the kNN-distance component:
+        clip(mean_dist_to_all_neighbours / calib_median_dist - 1, 0, 1),
+        where the mean is over the window's nearest-50 genuine
+        neighbours (no radius restriction) and the baseline is the
+        calibration median in-radius distance. Default False.
+
+        The final score is the MEAN of the enabled components; if all
+        three are disabled, density is re-enabled so a run never degrades.
     """
 
     def __init__(self, slidingWindow=100, n_neighbors=100,
                  radius_percentile=0.15, calib_samples=1000,
                  margin=20, k_min=200, step=25, n_jobs=1, contamination=0.1,
-                 use_density=True, use_knn_distance=False,
-                 use_knn_all_dist=False,
+                 use_density=True, use_distance_in_radius=False,
+                 use_knn_dist=False,
                  chunk_size=None, debug_csv=None,
-                 global_normalize=True,
-                 embeddings=False, embeddings_model="times_rcd",
-                 embed_layer="local"):
+                 global_normalize=True):
         super().__init__(contamination=contamination)
         # Default ON: z-score the WHOLE series (global mean/std per feature)
         # before windowing, so every window — at ingest AND scoring time —
         # sees globally-normalized values. Set False to restore the original
         # raw-amplitude behaviour.
         self.global_normalize = bool(global_normalize)
-        # ---- embedding mode (default OFF; opt-in via embeddings=True) -- #
-        # By default RAFA uses raw windows (original behaviour). When
-        # embeddings=True, an FT object takes over the embedding foundation
-        # model (Time_RCD): it validates the model name (unknown names fail
-        # fast there) and loads it as its ``model`` attribute.
-        self.embeddings = bool(embeddings)
-        self.embeddings_model = str(embeddings_model).lower()
-        # Which FT layer to read embeddings from: "local" (default, the
-        # 256-d encoder output local_embeddings, before the anomaly head)
-        # or "anomaly" (the GELU-anomaly-head hidden layer).
-        self.embed_layer = str(embed_layer).lower()
-        if self.embeddings:
-            self.ft = FT(self.embeddings_model)
-        else:
-            self.ft = None
         # Optional debug dump: if set to a path, append one row per scored
         # series (n_samples, n_windows, k_inference) to that CSV.
         self.debug_csv = debug_csv
@@ -153,13 +151,14 @@ class RAFA(BaseDetector):
         self._last_s_in_r = None
         self._last_med_dist = None
         # Score toggles: final score = mean of the enabled components.
-        #   use_density       -> ReLU(1 - count_in_radius / median_count_in_radius)
-        #   use_knn_distance  -> max(0, median_dist_in_radius / calib_median_dist - 1)  # [0, +inf)
-        # (if both are off we fall back to density so a run never degrades)
+        #   use_density            -> ReLU(1 - count_in_radius / median_count_in_radius)
+        #   use_distance_in_radius -> clip(median_dist_in_radius / calib_median_dist - 1, 0, 1)
+        #   use_knn_dist           -> clip(mean_dist_to_nearest_50 / calib_median_dist - 1, 0, 1)
+        # (if all are off we fall back to density so a run never degrades)
         self.use_density = bool(use_density)
-        self.use_knn_distance = bool(use_knn_distance)
-        self.use_knn_all_dist = bool(use_knn_all_dist)
-        if not (self.use_density or self.use_knn_distance or self.use_knn_all_dist):
+        self.use_distance_in_radius = bool(use_distance_in_radius)
+        self.use_knn_dist = bool(use_knn_dist)
+        if not (self.use_density or self.use_distance_in_radius or self.use_knn_dist):
             self.use_density = True
         self.slidingWindow = int(slidingWindow)
         self.n_neighbors = int(n_neighbors)
@@ -322,14 +321,6 @@ class RAFA(BaseDetector):
             dmeds[j] = float(np.median(d[in_r]))
         self._radius = radius
         self._calib_med = max(float(np.median(dmeds)), 1e-12)
-        # Baseline for the kNN-average-distance score: MEDIAN over the
-        # calibration rows of the MEAN distance to the NEAREST 50 genuine
-        # candidates (distance-ordered, pre-dedup — same statistic as
-        # inference, not just the in-radius subset).
-        all_dmeds = np.array([d[:50].mean() if d.size else np.nan for _, d in rows])
-        all_dmeds = all_dmeds[np.isfinite(all_dmeds)]
-        self._calib_mean_dist_all = float(np.median(all_dmeds)) if all_dmeds.size else float('inf')
-        self._calib_mean_dist_all = max(self._calib_mean_dist_all, 1e-12)
         # Baseline in-radius count: prefer the median over calibration rows;
         # if it is zero (majority of calibration rows had no in-radius
         # neighbour), fall back to the mean; if that is also zero, there is
@@ -529,17 +520,18 @@ class RAFA(BaseDetector):
         else:
             dens_score = np.maximum(1.0 - s_in_r / avg, 0.0)
         dens_score = np.where(np.isfinite(dens_score), dens_score, 1.0)
-        # kNN-distance score: relative median-distance inflation, clipped to [0, 1].
+        # In-radius distance score (use_distance_in_radius): relative
+        # median-distance inflation, clipped to [0, 1].
         dist_score = np.clip(med_dist / self._calib_med - 1.0, 0.0, 1.0)
         dist_score = np.where(np.isfinite(dist_score), dist_score, 1.0)
-        # kNN-average-distance score: relative inflation of the MEAN distance
-        # to ALL genuine neighbours (full deduped candidate set, no radius
-        # restriction) vs. the calibration median of that same statistic.
-        avg_dist_score = np.clip(mean_dist_all / self._calib_mean_dist_all - 1.0, 0.0, 1.0)
-        avg_dist_score = np.where(np.isfinite(avg_dist_score), avg_dist_score, 1.0)
+        # kNN-distance score (use_knn_dist): relative inflation of the MEAN
+        # distance to the nearest-50 genuine neighbours (no radius
+        # restriction) vs. the calibration median in-radius distance.
+        knn_dist_score = np.clip(mean_dist_all / self._calib_med - 1.0, 0.0, 1.0)
+        knn_dist_score = np.where(np.isfinite(knn_dist_score), knn_dist_score, 1.0)
         parts = [p for p, on in ((dens_score, self.use_density),
-                                 (dist_score, self.use_knn_distance),
-                                 (avg_dist_score, self.use_knn_all_dist)) if on]
+                                 (dist_score, self.use_distance_in_radius),
+                                 (knn_dist_score, self.use_knn_dist)) if on]
         return np.mean(parts, axis=0)
 
     @staticmethod
@@ -688,37 +680,6 @@ class RAFA(BaseDetector):
         d = d[np.isfinite(d)]
         return float(np.median(d)) if d.size else ''
 
-    def _embed_windows(self, Z):
-        """Embed raw windows (M, W*d) into one dense vector per window.
-
-        Used as the Chroma ``embedding_fn`` when ``embeddings=True``:
-        :meth:`_make_windows` flattens each window as (window x features)
-        time-major, so (M, W*d) rows are reshaped to (M, W, d) before the
-        foundation-model forward pass and the output is flattened back to
-        (M, E).  Applied at BOTH ingest and query time so both sides live
-        in the same embedding space.
-        """
-        Z = np.asarray(Z, dtype=np.float32)
-        if Z.ndim == 1:
-            Z = Z[None]
-        M, dim = Z.shape
-        W = int(self.slidingWindow)
-        if dim % W != 0:
-            raise ValueError(
-                f"window row length {dim} is not a multiple of the RAFA "
-                f"window {W}; cannot reshape for embedding")
-        d = dim // W
-        # normalize=False: keep the raw amplitude of each window. Per-window
-        # z-scoring (the default) would strip scale information, which RAFA
-        # relies on for distance-based anomaly scoring.
-        emb = self.ft.embed(Z.reshape(M, W, d), window_size=W, normalize=False,
-                            layer=getattr(self, 'embed_layer', 'local'))
-        # FT.embed returns a torch tensor on the foundation model's device
-        # (CUDA when available) — np.asarray can't convert CUDA tensors.
-        if hasattr(emb, "detach"):
-            emb = emb.detach().cpu().numpy()
-        return np.asarray(emb, dtype=np.float32).reshape(M, -1)
-
     def ingest_series(self, Z, gidx):
         """Create a fresh vector DB for this run and ingest the windows.
 
@@ -726,11 +687,6 @@ class RAFA(BaseDetector):
         opens the vector DB, sets the collection (named after the run id)
         and ingests ALL window rows, keyed by their GLOBAL window start
         positions so candidate IDs can be compared against time gaps.
-
-        When ``embeddings=True`` the DB is given the FT foundation-model
-        embedding function so every window is embedded (via
-        :meth:`_embed_windows`) at ingest AND at every query, keeping
-        both sides in the same vector space.
 
         Parameters
         ----------
@@ -742,8 +698,7 @@ class RAFA(BaseDetector):
         gidx = np.asarray(gidx)
         self._db_dir = tempfile.mkdtemp(prefix="rafa_")
         self._run_id = os.path.basename(self._db_dir)
-        emb_fn = self._embed_windows if self.ft is not None else None
-        self._db = VectorDB(path=self._db_dir, embedding_fn=emb_fn)
+        self._db = VectorDB(path=self._db_dir)
         # Chroma rejects names with trailing non-alphanumerics (mkdtemp
         # produces e.g. "rafa_bho89x1_"); strip trailing underscores.
         self._db.set_collection(name=self._run_id.rstrip("_"))

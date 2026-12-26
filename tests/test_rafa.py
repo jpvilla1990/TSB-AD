@@ -100,8 +100,7 @@ def test_calibration_matches_brute_force():
     # mirror fit_chunk: window -> ingest -> calibrate.
     # embeddings=False: this test validates the RAW-window distance path,
     # so the collection must store raw windows (not Time-RCD embeddings).
-    d = RAFA(slidingWindow=W, n_neighbors=k, calib_samples=n_calib,
-             embeddings=False)
+    d = RAFA(slidingWindow=W, n_neighbors=k, calib_samples=n_calib)
     Z, idx = d._make_windows(x)
     d.ingest_series(Z, idx)
     d._calibrate_pooled(Z, idx)  # stores results on the instance
@@ -257,8 +256,7 @@ def test_scoring_matches_brute_force():
     # step=1: the brute-force reference below builds stride-1 windows.
     # embeddings=False on both: brute-force reference uses raw windows, so
     # the collection must store raw windows (not Time-RCD embeddings).
-    proto = RAFA(slidingWindow=W, n_neighbors=k, calib_samples=300, step=1,
-                 embeddings=False)
+    proto = RAFA(slidingWindow=W, n_neighbors=k, calib_samples=300, step=1)
     # fit() globally normalizes the series BEFORE windowing (default
     # global_normalize=True), so the manual path must do the same or the
     # calibration radius is on the raw (unnormalized) scale.
@@ -268,7 +266,7 @@ def test_scoring_matches_brute_force():
     proto._calibrate_pooled(Z, idx)  # stores results on the instance
     radius, median_s_in_r = proto._radius, proto._median_s_in_r
     d = RAFA(slidingWindow=W, n_neighbors=k, calib_samples=300, step=1,
-             use_knn_distance=False, embeddings=False).fit(x)
+             use_distance_in_radius=False).fit(x)
     # k = the calibrated fetch count (RAFA._k_for(M)): the SAME k the
     # detector's scoring path used to fetch candidates.
     expected = _brute_window_scores(Z, idx, d._k_calibrated, radius,
