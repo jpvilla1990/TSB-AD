@@ -145,7 +145,9 @@ Optimal_Multi_algo_HP_dict = {
     'AxonAD': {'win_size': 100, 'd_model': 128, 'num_heads': 8, 'lr': 0.0005, 'kl_tail_k': 10, 'forecast_steps': 1},
     'RAFA_density_only': {'slidingWindow': 100, 'n_neighbors': 100, 'radius_percentile': 0.4, 'calib_samples': 1000, 'margin': 20, 'step': 25, 'n_jobs': 1, 'use_density': True, 'use_distance_in_radius': False},
     'RAFA_distance_in_radius_only': {'slidingWindow': 100, 'n_neighbors': 100, 'radius_percentile': 0.4, 'calib_samples': 1000, 'margin': 20, 'step': 25, 'n_jobs': 1, 'use_density': False, 'use_distance_in_radius': True},
-    'RAFA_all': {'slidingWindow': 100, 'n_neighbors': 100, 'radius_percentile': 0.4, 'calib_samples': 1000, 'margin': 20, 'step': 25, 'n_jobs': 1, 'use_density': True, 'use_distance_in_radius': True},
+    'RAFA_all': {'slidingWindow': 100, 'n_neighbors': 100, 'radius_percentile': 0.4, 'calib_samples': 1000, 'margin': 20, 'step': 25, 'n_jobs': 1, 'use_density': True, 'use_distance_in_radius': True, 'use_knn_dist': True},
+    'RAFA_knn_only': {'slidingWindow': 100, 'n_neighbors': 100, 'radius_percentile': 0.4, 'calib_samples': 1000, 'margin': 20, 'step': 25, 'n_jobs': 1, 'use_density': False, 'use_distance_in_radius': False, 'use_knn_dist': True},
+    'RAFA_dd': {'slidingWindow': 100, 'n_neighbors': 100, 'radius_percentile': 0.4, 'calib_samples': 1000, 'margin': 20, 'step': 25, 'n_jobs': 1, 'use_density': True, 'use_distance_in_radius': True, 'use_knn_dist': False},
 }
 
 

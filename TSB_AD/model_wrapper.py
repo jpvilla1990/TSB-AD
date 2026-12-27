@@ -225,9 +225,10 @@ def run_RAFA_density_only(data, slidingWindow=100, n_neighbors=100,
                     use_density=True, use_distance_in_radius=False, use_knn_dist=False,
                     global_normalize=True,
                     debug_csv=None, debug_label=''):
-    """RAFA (raw windows, w=100, P15 radius) with DENSITY score only by default:
-    score = ReLU(1 - count_in_radius / median_count_in_radius).
-    embeddings is OFF by default (raw-window behaviour).
+    """RAFA (raw z-scored windows, w=100) with the DENSITY score only by
+    default: ReLU(1 - count_in_radius / median_count_in_radius), the deficit
+    of genuine neighbours inside the calibrated radius (score in [0, 1]).
+    Signature default radius is P15 (0.15); HP_list runs use P40 (0.4).
     use_density / use_distance_in_radius / use_knn_dist may be overridden via HP_list."""
     from .models.RAFA import RAFA
     clf = RAFA(slidingWindow=slidingWindow, n_neighbors=n_neighbors,
@@ -252,9 +253,10 @@ def run_RAFA_distance_in_radius_only(data, slidingWindow=100, n_neighbors=100,
                     use_density=False, use_distance_in_radius=True, use_knn_dist=False,
                     global_normalize=True,
                     debug_csv=None, debug_label=''):
-    """RAFA (raw windows, w=100, P15 radius) with kNN-DISTANCE score only by default:
-    score = ReLU(median in-radius distance / median calibration in-radius
-    distance - 1). embeddings is OFF by default (raw-window behaviour).
+    """RAFA (raw z-scored windows, w=100) with the IN-RADIUS DISTANCE score
+    only by default: clip(median in-radius neighbour distance / calibration
+    median in-radius distance - 1, 0, 1). Signature default radius is P15
+    (0.15); HP_list runs use P40 (0.4).
     use_density / use_distance_in_radius / use_knn_dist may be overridden via HP_list."""
     from .models.RAFA import RAFA
     clf = RAFA(slidingWindow=slidingWindow, n_neighbors=n_neighbors,
@@ -279,12 +281,13 @@ def run_RAFA_all(data, slidingWindow=100, n_neighbors=100,
                     use_density=True, use_distance_in_radius=True, use_knn_dist=False,
                     global_normalize=True,
                     debug_csv=None, debug_label=''):
-    """RAFA with RAW windows (NO embeddings, original RAFA behaviour),
-    w=100, BOTH scores enabled:
-    final score = mean(density, knn-distance) on raw z-scored windows.
-    If use_knn_dist is enabled (via HP_list) a third term is added:
-    relative inflation of the MEAN kNN distance to ALL neighbours (no
-    radius restriction) vs. its calibration median.
+    """RAFA (raw z-scored windows, w=100) with ALL THREE scores enabled:
+    final score = mean(density, in-radius distance, and the kNN-distance
+    term when use_knn_dist is set; HP_list passes use_knn_dist=True, so
+    'RAFA_all' = all three terms). The kNN term is the relative inflation
+    of the MEAN distance to the nearest knn_k=50 genuine neighbours (no
+    radius restriction) vs. the calibration median in-radius distance.
+    Signature default radius is P15 (0.15); HP_list runs use P40 (0.4).
     use_density / use_distance_in_radius / use_knn_dist may be overridden via HP_list."""
     from .models.RAFA import RAFA
     clf = RAFA(slidingWindow=slidingWindow, n_neighbors=n_neighbors,
@@ -309,10 +312,10 @@ def run_RAFA_knn_only(data, slidingWindow=100, n_neighbors=100,
                     use_density=False, use_distance_in_radius=False, use_knn_dist=True,
                     global_normalize=True,
                     debug_csv=None, debug_label=''):
-    """RAFA (raw windows, w=100, P15 radius) with the kNN-AVERAGE-DISTANCE
-    score only: mean distance to the NEAREST 50 genuine neighbours, divided
-    by the calibration median of that statistic, clipped to [0, 1].
-    embeddings is OFF by default (raw-window behaviour)."""
+    """RAFA (raw z-scored windows, w=100) with the kNN-AVERAGE-DISTANCE
+    score only: clip(mean distance to the NEAREST knn_k=50 genuine
+    neighbours / calibration median in-radius distance - 1, 0, 1).
+    Signature default radius is P15 (0.15); HP_list runs use P40 (0.4)."""
     from .models.RAFA import RAFA
     clf = RAFA(slidingWindow=slidingWindow, n_neighbors=n_neighbors,
                  radius_percentile=radius_percentile,
@@ -336,9 +339,10 @@ def run_RAFA_dd(data, slidingWindow=100, n_neighbors=100,
                     use_density=True, use_distance_in_radius=True, use_knn_dist=False,
                     global_normalize=True,
                     debug_csv=None, debug_label=''):
-    """RAFA (raw windows, w=100) with DENSITY + kNN-DISTANCE scores only (NO knn term):
-    final score = mean(density, knn-median-distance).
-    embeddings is OFF (raw-window behaviour)."""
+    """RAFA (raw z-scored windows, w=100) with DENSITY + IN-RADIUS DISTANCE
+    scores only (NO kNN-distance term):
+    final score = mean(density, in-radius-distance).
+    Signature default radius is P15 (0.15); HP_list runs use P40 (0.4)."""
     from .models.RAFA import RAFA
     clf = RAFA(slidingWindow=slidingWindow, n_neighbors=n_neighbors,
                  radius_percentile=radius_percentile,
