@@ -65,6 +65,7 @@ import tempfile
 import numpy as np
 
 from .base import BaseDetector
+from .FT import FT
 from .vector_db import VectorDB
 
 
@@ -617,7 +618,6 @@ class RAFA(BaseDetector):
             # Hand the series to FT once per fit: FT builds the backend for
             # `embedding_model` (first fit only; reused across chunks) and
             # sets its reference from X. All implementation lives in FT.
-            from .FT import FT
             if self._ft is None:
                 self._ft = FT(self.embedding_model)
             self._ft.set_reference(X)
