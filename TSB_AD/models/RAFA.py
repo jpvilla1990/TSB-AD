@@ -615,12 +615,9 @@ class RAFA(BaseDetector):
         if self.global_normalize:
             X = self._global_normalize(X)
         if self.embeddings:
-            # Hand the series to FT once per fit: FT builds the backend for
-            # `embedding_model` (first fit only; reused across chunks) and
-            # sets its reference from X. All implementation lives in FT.
-            if self._ft is None:
-                self._ft = FT(self.embedding_model)
-            self._ft.set_reference(X)
+            # FT owns everything model-specific (series/reference setup
+            # included); RAFA only hands it the model name and the series.
+            self._ft = FT(self.embedding_model, X)
         if self.chunk_size is None:
             self.decision_scores_ = self.fit_chunk(X)
         else:

@@ -14,17 +14,18 @@ What FT provides:
   use, verifies the release SHA256, and loads with ``strict=True`` into the
   rewrite below (parameter names preserved, so the published checkpoint fits).
 * :class:`FT` — the manager RAFA's ``embeddings`` mode instantiates. RAFA
-  only passes the model name and the series; FT owns everything else.
-  ``set_reference(X)`` encodes the normal reference once per series
-  (reference adapter memory precomputed with the model's own forward path),
-  and the single public entry point ``embed(Z)`` dispatches on
-  ``model_name`` to that model's implementation (``_embed_<model_name>``),
-  running query windows through the query half of the forward with the
-  cached memory and outputting the model's last hidden layer
-  (``query_local_embeddings``, ``(B, T, C, d_proj)``) pooled per window —
-  the layer the detection head itself reads, so it best fits retrieval.
-  Layers: ``local`` (256-d), ``anomaly`` (128-d pre-logit), ``encoder``
-  (512-d).
+  only calls ``FT(model_name, X)`` and ``ft.embed(Z)``; FT owns everything
+  else. The constructor takes the full series and each model initializes
+  itself from it (``_init_<model_name>`` — for ``"anlu"``: reference prefix
+  + full-series stats + cached reference memory, precomputed with the
+  model's own forward path), and the single public entry point ``embed(Z)``
+  dispatches on ``model_name`` to that model's implementation
+  (``_embed_<model_name>``), running query windows through the query half of
+  the forward with the cached memory and outputting the model's last hidden
+  layer (``query_local_embeddings``, ``(B, T, C, d_proj)``) pooled per
+  window — the layer the detection head itself reads, so it best fits
+  retrieval. Layers: ``local`` (256-d), ``anomaly`` (128-d pre-logit),
+  ``encoder`` (512-d).
 
 RAFA uses ``FT.embed`` as the VectorDB ``embedding_fn``; VectorDB applies it
 at BOTH ingest and query time, so stored vectors and queries live in the
@@ -32,8 +33,8 @@ same embedding space and all distances are measured there.
 
 The published model is univariate; multi-channel input is embedded per channel
 and concatenated (documented extension). Flattened multivariate ``(M, d*W)``
-windows are disambiguated with the channel count learned by
-``set_reference``.
+windows are disambiguated with the channel count learned from the series at
+construction.
 """
 
 from __future__ import annotations
@@ -784,6 +785,13 @@ class FT:
         Embedding model name; validated against :attr:`VALID_MODELS`
         (currently only ``"anlu"`` — the s38000 reference-conditioned model
         rewritten in this file).
+    X : array-like or None
+        The full series, ``(n,)`` or ``(n, C)``. Required at construction
+        for models that need it — ``"anlu"`` is reference-conditioned and
+        builds its reference prefix + normalization stats from ``X``
+        (setup dispatches to ``_init_<model_name>``, mirroring how
+        :meth:`embed` dispatches to ``_embed_<model_name>``). Models that
+        need no series take ``X=None``.
     device : str or None
         Torch device; None picks CUDA when available, else CPU.
     batch_size : int
@@ -810,7 +818,7 @@ class FT:
     VALID_MODELS = ("anlu",)
     VALID_LAYERS = ("local", "anomaly", "encoder")
 
-    def __init__(self, model_name="anlu", device=None, batch_size=64,
+    def __init__(self, model_name="anlu", X=None, device=None, batch_size=64,
                  checkpoint=None, cache_dir=None, reference_size=10000,
                  layer="local", load=True):
         name = str(model_name).lower()
@@ -832,11 +840,26 @@ class FT:
         self.reference_size = int(reference_size)
         self.layer = str(layer)
         self.model = None
-        # Per-channel reference state: list of dicts with keys
-        # ref, ref_mask, memory, mu, eta (see set_reference).
+        # Model-specific state (for "anlu": per-channel reference dicts with
+        # keys ref, ref_mask, memory, mu, eta — see _init_anlu).
         self._channels = None
         if load:
             self.load()
+        # Series setup is model-specific and happens HERE, not in the caller:
+        # each model that needs the series implements ``_init_<model>(X)`` and
+        # receives it at construction — the same dispatch pattern as
+        # :meth:`embed` -> ``_embed_<model>``. Callers (RAFA) only ever write
+        # ``FT(model_name, X)`` and know nothing about references.
+        init_handler = getattr(self, f"_init_{self.model_name}", None)
+        if X is not None:
+            if init_handler is None:
+                raise ValueError(
+                    f"model {self.model_name!r} takes no series at construction")
+            init_handler(X)
+        elif init_handler is not None:
+            raise ValueError(
+                f"model {self.model_name!r} needs the series at construction: "
+                f"FT({self.model_name!r}, X)")
 
     def load(self) -> "FT":
         """Load the foundation model into ``self.model`` (idempotent, cached)."""
@@ -863,17 +886,17 @@ class FT:
         eta = np.maximum(X.std(axis=0), 1e-4)
         return mu.astype(np.float32), eta.astype(np.float32)
 
-    def set_reference(self, X):
-        """Set the normal reference from the full series ``X``.
+    def _init_anlu(self, X):
+        """anlu series setup — this model is reference-conditioned.
 
-        ``X`` is ``(n,)`` or ``(n, C)`` (RAFA passes the globally normalized
-        series). The reference is the first ``min(reference_size, n)``
-        samples; both the reference and every later window are normalized
-        with the full-series per-channel statistics (paper eq. 7,
-        ``full_query_shared``). The reference encoder + resampler run ONCE
-        here; every later :meth:`embed` reuses the cached memory. The channel
-        count ``C`` learned here also disambiguates flattened multivariate
-        windows at embed time.
+        ``X`` is the full series, ``(n,)`` or ``(n, C)`` (RAFA passes the
+        globally normalized series). The reference is the first
+        ``min(reference_size, n)`` samples; both the reference and every
+        later window are normalized with the full-series per-channel
+        statistics (paper eq. 7, ``full_query_shared``). The reference
+        encoder + resampler run ONCE here; every later :meth:`embed` reuses
+        the cached memory. The channel count ``C`` learned here also
+        disambiguates flattened multivariate windows at embed time.
         """
         self._require_loaded()
         X = np.asarray(X, dtype=np.float32)
@@ -945,9 +968,9 @@ class FT:
         Parameters
         ----------
         Z : (M, W), (M, W*C) or (M, W, C) raw windows. Two-dimensional input
-            is ``(M, W)`` when the reference is univariate and flattened
+            is ``(M, W)`` when the series is univariate and flattened
             ``(M, W*C)`` when it is multivariate (the channel count is
-            learned from :meth:`set_reference`).
+            learned from the series at construction).
 
         Returns
         -------
@@ -972,7 +995,8 @@ class FT:
         published model is univariate).
         """
         if not self._channels:
-            raise RuntimeError("call set_reference() before embed()")
+            raise RuntimeError(
+                f"FT({self.model_name!r}) was constructed without a series")
         layer = self.layer
         Z = np.asarray(Z, dtype=np.float32)
         Cref = len(self._channels)
@@ -993,8 +1017,8 @@ class FT:
             raise ValueError(f"Z must be (M, W), (M, W*C) or (M, W, C); got {Z.shape}")
         if C != Cref:
             raise ValueError(
-                f"windows have {C} channels but the reference was set with "
-                f"{Cref}; call set_reference() with matching channels")
+                f"windows have {C} channels but the series had {Cref} "
+                f"(construct FT with a matching series)")
         parts = [
             self._embed_channel(Z[:, :, c], self._channels[c], layer, True,
                                 self.batch_size)
