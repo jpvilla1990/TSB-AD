@@ -132,31 +132,14 @@ class RAFA(BaseDetector):
         three are disabled, density is re-enabled so a run never degrades.
     embeddings : bool
         Enable foundation-model embeddings (default False). When True, every
-        window is embedded with the foundation model's last hidden layer
-        before ingest, and queries are embedded identically at retrieval, so
-        all vector-DB distances are measured in the embedding space.
-    embeddings_model : str
-        Embedding backend name, managed by an :class:`FT` object (see
+        window is embedded with the foundation model before ingest, and
+        queries are embedded identically at retrieval, so all vector-DB
+        distances are measured in the embedding space. The whole
+        implementation lives in :mod:`TSB_AD.models.FT`.
+    embedding_model : str
+        Foundation model name, passed straight to ``FT`` (see
         :mod:`TSB_AD.models.FT`); valid names are ``FT.VALID_MODELS``
-        (currently ``"anlu"`` — the s38000 reference-conditioned foundation
-        model, rewritten self-contained inside :mod:`TSB_AD.models.FT`;
-        weights auto-downloaded from HF ``thu-sail-lab/Anlu``).
-    embeddings_layer : str
-        Which hidden layer to read: ``"local"`` (default; the encoder's last
-        hidden layer output, ``d_proj``-d), ``"anomaly"`` (the layer directly
-        before the detection logits, ``d_proj // 2``-d) or ``"encoder"``
-        (final block patch representations, ``d_model``-d).
-    embeddings_reference_size : int
-        Reference length: the first min(size, n) samples of the series form
-        the reference record (paper Sec 4.1 protocol: the first
-        min(b, 10000) training-prefix samples). Default 10000.
-    embeddings_checkpoint : str or None
-        Optional local path to the Anlu s38000 ``model.safetensors`` weights
-        (file or containing directory). Default: downloaded from Hugging Face
-        ``thu-sail-lab/Anlu`` and SHA256-verified against the published
-        release.
-    embeddings_batch_size : int
-        Forward batch size for the embedding model (default 64).
+        (currently ``"anlu"``).
     """
 
     def __init__(self, slidingWindow=100, n_neighbors=100,
@@ -166,9 +149,7 @@ class RAFA(BaseDetector):
                  use_knn_dist=False, knn_k=50,
                  chunk_size=None, debug_csv=None,
                  global_normalize=True,
-                 embeddings=False, embeddings_model="anlu",
-                 embeddings_layer="local", embeddings_reference_size=10000,
-                 embeddings_checkpoint=None, embeddings_batch_size=64):
+                 embeddings=False, embedding_model="anlu"):
         super().__init__(contamination=contamination)
         # Default ON: z-score the WHOLE series (global mean/std per feature)
         # before windowing, so every window — at ingest AND scoring time —
@@ -176,31 +157,15 @@ class RAFA(BaseDetector):
         # raw-amplitude behaviour.
         self.global_normalize = bool(global_normalize)
         # ---- embedding mode (default OFF; opt-in via embeddings=True) ---- #
-        # When on, every window is embedded with the foundation model's last
-        # hidden layer (managed by an FT object, see TSB_AD/models/FT.py)
-        # BEFORE ingest, and queries are embedded the same way at retrieval,
-        # so all Chroma distances are measured in the embedding space
-        # (VectorDB applies the embedding function at BOTH ingest and query
-        # time).
+        # When on, windows are embedded with a foundation model BEFORE ingest
+        # and queries are embedded the same way at retrieval (VectorDB applies
+        # the embedding function at BOTH times), so all Chroma distances are
+        # measured in the embedding space. RAFA only holds the on/off flag and
+        # the model name; the whole implementation lives in FT
+        # (TSB_AD/models/FT.py) — see _embed() below.
         self.embeddings = bool(embeddings)
-        self.embeddings_model = str(embeddings_model).lower()
-        self.embeddings_layer = str(embeddings_layer)
-        self.embeddings_reference_size = int(embeddings_reference_size)
-        self.embeddings_checkpoint = embeddings_checkpoint
-        self.embeddings_batch_size = int(embeddings_batch_size)
+        self.embedding_model = str(embedding_model)
         self._ft = None
-        if str(embeddings_layer) not in ("local", "anomaly", "encoder"):
-            raise ValueError(
-                f"embeddings_layer={embeddings_layer!r} is not supported; "
-                "valid layers: 'local', 'anomaly', 'encoder'")
-        if self.embeddings:
-            # Lazy import: keeps torch out of RAFA's default (embeddings=False)
-            # construction path; FT.VALID_MODELS is the authoritative list.
-            from .FT import FT
-            if self.embeddings_model not in FT.VALID_MODELS:
-                raise ValueError(
-                    f"embeddings_model={embeddings_model!r} is not supported; "
-                    f"valid models: {', '.join(FT.VALID_MODELS)}")
         # Optional debug dump: if set to a path, append one row per scored
         # series (n_samples, n_windows, k_inference) to that CSV.
         self.debug_csv = debug_csv
@@ -283,44 +248,16 @@ class RAFA(BaseDetector):
         return Z.astype(np.float64, copy=False), idx
 
     # ------------------------------------------------------------------ #
-    def _init_embeddings(self, X):
-        """Build the FT backend and set the reference (paper Sec 4.1).
+    def _embed(self, Z):
+        """Embed raw windows with the foundation model.
 
-        The reference is the first ``embeddings_reference_size`` samples of
-        the (globally normalized) series — the analog of the paper's
-        first-min(b, 10000) training-prefix protocol — normalized with the
-        full-series statistics (paper eq. 7: the reference uses the query's
-        statistics). Built lazily on first fit and reused across chunks.
+        The ONE embedding function in RAFA: the implementation is just
+        ``model.embed`` and lives in FT (TSB_AD/models/FT.py), which
+        dispatches on the chosen ``embedding_model``. VectorDB applies this
+        at BOTH ingest and query time, so stored vectors and queries live in
+        the same embedding space.
         """
-        from .FT import FT
-        X = np.asarray(X, dtype=np.float64)
-        C = 1 if X.ndim == 1 else X.shape[1]
-        n = X.shape[0]
-        if self._ft is None:
-            self._ft = FT(model_name=self.embeddings_model, input_c=C,
-                          batch_size=self.embeddings_batch_size,
-                          checkpoint=self.embeddings_checkpoint,
-                          win_size_hint=self.slidingWindow)
-        X2d = X.reshape(-1, 1) if X.ndim == 1 else X
-        X2d = X2d.astype(np.float32)
-        mu = X2d.mean(axis=0)
-        eta = np.maximum(X2d.std(axis=0), 1e-4)
-        ref = X2d[:min(self.embeddings_reference_size, n)]
-        self._ft.set_reference(ref, query_stats=(mu, eta))
-
-    def _embed_windows(self, Z):
-        """VectorDB embedding_fn: raw windows -> foundation-model embeddings.
-
-        Applied by VectorDB at BOTH ingest and query time, so stored vectors
-        and queries live in the same embedding space and all distances are
-        measured there. ``Z`` is ``(M, W)`` univariate or ``(M, d*W)``
-        multivariate (flattened d x W windows); the backend reshapes using
-        the slidingWindow hint passed to FT in :meth:`_init_embeddings`.
-        """
-        if self._ft is None:
-            raise RuntimeError("embeddings=True but the FT backend is not "
-                               "initialized (fit() must run first).")
-        return self._ft.embed_windows(Z, layer=self.embeddings_layer)
+        return self._ft.embed(Z)
 
     # ------------------------------------------------------------------ #
     def _k_for(self, M):
@@ -677,7 +614,13 @@ class RAFA(BaseDetector):
         if self.global_normalize:
             X = self._global_normalize(X)
         if self.embeddings:
-            self._init_embeddings(X)
+            # Hand the series to FT once per fit: FT builds the backend for
+            # `embedding_model` (first fit only; reused across chunks) and
+            # sets its reference from X. All implementation lives in FT.
+            from .FT import FT
+            if self._ft is None:
+                self._ft = FT(self.embedding_model)
+            self._ft.set_reference(X)
         if self.chunk_size is None:
             self.decision_scores_ = self.fit_chunk(X)
         else:
@@ -803,7 +746,7 @@ class RAFA(BaseDetector):
         self._db_dir = tempfile.mkdtemp(prefix="rafa_")
         self._run_id = os.path.basename(self._db_dir)
         self._db = VectorDB(path=self._db_dir,
-                            embedding_fn=self._embed_windows if self.embeddings else None)
+                            embedding_fn=self._embed if self.embeddings else None)
         # Chroma rejects names with trailing non-alphanumerics (mkdtemp
         # produces e.g. "rafa_bho89x1_"); strip trailing underscores.
         self._db.set_collection(name=self._run_id.rstrip("_"))

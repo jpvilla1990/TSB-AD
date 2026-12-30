@@ -13,23 +13,27 @@ What FT provides:
   a local path / ``ANLU_CHECKPOINT`` env var / automatic HF download on first
   use, verifies the release SHA256, and loads with ``strict=True`` into the
   rewrite below (parameter names preserved, so the published checkpoint fits).
-* :class:`FT` — the manager RAFA's ``embeddings`` mode instantiates:
-  ``set_reference()`` encodes the normal prefix once per series (reference
-  adapter memory precomputed with the model's own forward path), and
-  ``embed_windows()`` runs query windows through the query half of the forward
-  with that cached memory and outputs the model's last hidden layer
-  (``query_local_embeddings``, ``(B, T, C, d_proj)``) pooled per window — the
-  layer the detection head itself reads, so it best fits retrieval. Layers:
-  ``local`` (256-d), ``anomaly`` (128-d pre-logit), ``encoder`` (512-d).
+* :class:`FT` — the manager RAFA's ``embeddings`` mode instantiates. RAFA
+  only passes the model name and the series; FT owns everything else.
+  ``set_reference(X)`` encodes the normal reference once per series
+  (reference adapter memory precomputed with the model's own forward path),
+  and the single public entry point ``embed(Z)`` dispatches on
+  ``model_name`` to that model's implementation (``_embed_<model_name>``),
+  running query windows through the query half of the forward with the
+  cached memory and outputting the model's last hidden layer
+  (``query_local_embeddings``, ``(B, T, C, d_proj)``) pooled per window —
+  the layer the detection head itself reads, so it best fits retrieval.
+  Layers: ``local`` (256-d), ``anomaly`` (128-d pre-logit), ``encoder``
+  (512-d).
 
-RAFA uses ``FT.embed_windows`` as the VectorDB ``embedding_fn``; VectorDB
-applies it at BOTH ingest and query time, so stored vectors and queries live
-in the same embedding space and all distances are measured there.
+RAFA uses ``FT.embed`` as the VectorDB ``embedding_fn``; VectorDB applies it
+at BOTH ingest and query time, so stored vectors and queries live in the
+same embedding space and all distances are measured there.
 
 The published model is univariate; multi-channel input is embedded per channel
-and concatenated (documented extension). Multi-channel flattened ``(M, d*W)``
-windows are disambiguated with ``win_size_hint`` (RAFA passes its
-``slidingWindow``).
+and concatenated (documented extension). Flattened multivariate ``(M, d*W)``
+windows are disambiguated with the channel count learned by
+``set_reference``.
 """
 
 from __future__ import annotations
@@ -764,18 +768,22 @@ def load_foundation_model(checkpoint: str | None = None, device: str = "cpu",
 # FT manager                                                                    #
 # --------------------------------------------------------------------------- #
 class FT:
-    """Manage the foundation model used for RAFA window embedding.
+    """Foundation-model manager — owns the WHOLE embedding implementation.
+
+    RAFA only hands FT the model name and the series; everything else
+    (reference protocol, normalization, layer choice, batching, checkpoint
+    resolution, download) lives here. The single public embedding entry
+    point is :meth:`embed`, which dispatches on ``model_name`` to that
+    model's own implementation (``_embed_<model_name>``) — new foundation
+    models plug in by adding one method and one name in
+    :attr:`VALID_MODELS`.
 
     Parameters
     ----------
     model_name : str
-        Backend name; validated against :attr:`VALID_MODELS` (currently only
-        ``"anlu"`` — the s38000 reference-conditioned model rewritten in this
-        file).
-    input_c : int
-        Channels of the incoming series/windows. The published model is
-        univariate; ``input_c > 1`` embeds each channel independently and
-        concatenates the per-channel embeddings.
+        Embedding model name; validated against :attr:`VALID_MODELS`
+        (currently only ``"anlu"`` — the s38000 reference-conditioned model
+        rewritten in this file).
     device : str or None
         Torch device; None picks CUDA when available, else CPU.
     batch_size : int
@@ -783,12 +791,18 @@ class FT:
     checkpoint : str or None
         Optional local path to the s38000 ``model.safetensors`` (file or
         containing directory). Default: automatic HF download with SHA256
-        verification. ``phi_checkpoint`` is accepted as a legacy alias.
+        verification.
     cache_dir : str or None
         Hugging Face cache directory.
-    win_size_hint : int or None
-        Window length used to disambiguate flattened ``(M, d*W)`` multivariate
-        window matrices (RAFA passes its ``slidingWindow``).
+    reference_size : int
+        Reference length: the first ``min(reference_size, n)`` samples of
+        the series form the reference record (paper Sec 4.1 protocol).
+        Default 10000.
+    layer : str
+        Which hidden layer to read: ``"local"`` (default; the model's last
+        hidden layer output, 256-d), ``"anomaly"`` (directly before the
+        detection logits, 128-d) or ``"encoder"`` (final block patch
+        representations, 512-d).
     load : bool
         If True (default), load the model immediately.
     """
@@ -796,23 +810,27 @@ class FT:
     VALID_MODELS = ("anlu",)
     VALID_LAYERS = ("local", "anomaly", "encoder")
 
-    def __init__(self, model_name="anlu", input_c=1, device=None, batch_size=64,
-                 checkpoint=None, cache_dir=None, phi_checkpoint=None,
-                 win_size_hint=None, load=True):
+    def __init__(self, model_name="anlu", device=None, batch_size=64,
+                 checkpoint=None, cache_dir=None, reference_size=10000,
+                 layer="local", load=True):
         name = str(model_name).lower()
         if name not in self.VALID_MODELS:
             raise ValueError(
                 f"model_name={model_name!r} is not a valid foundation model. "
                 f"Valid models: {', '.join(self.VALID_MODELS)}")
+        if layer not in self.VALID_LAYERS:
+            raise ValueError(
+                f"layer={layer!r} is not supported; valid layers: "
+                f"{', '.join(self.VALID_LAYERS)}")
         self.model_name = name
-        self.input_c = int(input_c)
         if device is None:
             device = "cuda" if torch.cuda.is_available() else "cpu"
         self.device = torch.device(device)
         self.batch_size = int(batch_size)
-        self.checkpoint = checkpoint if checkpoint is not None else phi_checkpoint
+        self.checkpoint = checkpoint
         self.cache_dir = cache_dir
-        self.win_size_hint = int(win_size_hint) if win_size_hint is not None else None
+        self.reference_size = int(reference_size)
+        self.layer = str(layer)
         self.model = None
         # Per-channel reference state: list of dicts with keys
         # ref, ref_mask, memory, mu, eta (see set_reference).
@@ -845,40 +863,31 @@ class FT:
         eta = np.maximum(X.std(axis=0), 1e-4)
         return mu.astype(np.float32), eta.astype(np.float32)
 
-    def set_reference(self, reference, query_stats=None):
-        """Store the normal reference prefix and precompute its adapter memory.
+    def set_reference(self, X):
+        """Set the normal reference from the full series ``X``.
 
-        ``reference`` is ``(L,)`` or ``(L, C)``; ``query_stats`` optionally
-        provides the per-channel ``(mu, eta)`` that BOTH reference and windows
-        are normalized with (the release's ``full_query_shared`` rule — RAFA
-        passes the full-series statistics). The reference encoder + resampler
-        run ONCE here; every later :meth:`embed_windows` reuses the memory.
+        ``X`` is ``(n,)`` or ``(n, C)`` (RAFA passes the globally normalized
+        series). The reference is the first ``min(reference_size, n)``
+        samples; both the reference and every later window are normalized
+        with the full-series per-channel statistics (paper eq. 7,
+        ``full_query_shared``). The reference encoder + resampler run ONCE
+        here; every later :meth:`embed` reuses the cached memory. The channel
+        count ``C`` learned here also disambiguates flattened multivariate
+        windows at embed time.
         """
         self._require_loaded()
-        R = np.asarray(reference, dtype=np.float32)
-        if R.ndim == 1:
-            R = R[:, None]
-        if R.ndim != 2 or R.shape[0] == 0:
-            raise ValueError(f"reference must be a nonempty 1D/2D array, got {R.shape}")
-        C = R.shape[1]
-        if query_stats is not None:
-            mu, eta = query_stats
-            mu = np.asarray(mu, dtype=np.float32).reshape(-1)
-            eta = np.asarray(eta, dtype=np.float32).reshape(-1)
-            if mu.size == 1 and C > 1:
-                mu = np.full(C, mu[0], dtype=np.float32)
-                eta = np.full(C, eta[0], dtype=np.float32)
-            if mu.size != C:
-                raise ValueError(f"query_stats have {mu.size} channels, reference has {C}")
+        X = np.asarray(X, dtype=np.float32)
+        if X.ndim == 1:
+            X = X[:, None]
+        if X.ndim != 2 or X.shape[0] == 0:
+            raise ValueError(f"X must be a nonempty 1D/2D array, got {X.shape}")
+        n, C = X.shape
+        mu, eta = self._stats(X)                       # full-series statistics
+        R = X[:min(self.reference_size, n)]
         self._channels = []
         for c in range(C):
-            Rc = R[:, c:c + 1]
-            if query_stats is not None:
-                mu_c, eta_c = float(mu[c]), float(eta[c])
-            else:
-                m, e = self._stats(Rc)
-                mu_c, eta_c = float(m[0]), float(e[0])
-            Rn = (Rc - mu_c) / eta_c
+            mu_c, eta_c = float(mu[c]), float(eta[c])
+            Rn = (R[:, c:c + 1] - mu_c) / eta_c
             ref = torch.from_numpy(Rn).unsqueeze(0).to(self.device)      # (1, L, 1)
             ref_mask = torch.ones(1, Rn.shape[0], dtype=torch.bool, device=self.device)
             with torch.inference_mode():
@@ -921,63 +930,74 @@ class FT:
                 out.append(emb.detach().cpu().numpy().astype(np.float32))
         result = np.concatenate(out, axis=0) if out else np.zeros((0, 0), dtype=np.float32)
         if not np.isfinite(result).all():
-            raise RuntimeError("FT.embed_windows produced non-finite embeddings")
+            raise RuntimeError("FT.embed produced non-finite embeddings")
         return result
 
-    def embed_windows(self, Z, layer: str = "local", normalize: bool = True,
-                      batch_size: int | None = None) -> np.ndarray:
-        """Embed raw windows into one dense vector per window (numpy in/out).
+    def embed(self, Z) -> np.ndarray:
+        """Embed raw windows with the chosen foundation model.
+
+        The ONE public embedding entry point. Dispatches on ``model_name``
+        to that model's own implementation (``_embed_<model_name>``).
+        VectorDB applies it at BOTH ingest and query time, so stored vectors
+        and queries live in the same embedding space and all distances are
+        measured there.
 
         Parameters
         ----------
-        Z : (M, W), (M, W*C) or (M, W, C) raw windows. Flattened multivariate
-            input is disambiguated with ``win_size_hint``.
-        layer : "local" (default), "anomaly" or "encoder"
-            * ``"local"`` — the model's last hidden layer output
-              (``query_local_embeddings``, 256-d), mean-pooled over time — the
-              layer the detection head reads, so it best fits retrieval;
-            * ``"anomaly"`` — the hidden layer directly before the detection
-              logits (128-d), pooled;
-            * ``"encoder"`` — the final block's patch representations
-              (512-d), pooled.
-        normalize : bool
-            If True, windows are normalized with the reference's query
-            statistics (``full_query_shared``). The SAME function must be used
-            at ingest and query time.
-        batch_size : int, optional
-            Forward batch size (default: the FT ``batch_size``).
+        Z : (M, W), (M, W*C) or (M, W, C) raw windows. Two-dimensional input
+            is ``(M, W)`` when the reference is univariate and flattened
+            ``(M, W*C)`` when it is multivariate (the channel count is
+            learned from :meth:`set_reference`).
 
         Returns
         -------
         (M, E) float32 embeddings, finite. Multi-channel input concatenates
         the per-channel embeddings along E.
         """
-        if layer not in self.VALID_LAYERS:
+        handler = getattr(self, f"_embed_{self.model_name}", None)
+        if handler is None:
             raise ValueError(
-                f"unknown layer {layer!r}; expected one of {self.VALID_LAYERS}")
+                f"FT has no embed implementation for model {self.model_name!r}")
+        return handler(Z)
+
+    def _embed_anlu(self, Z) -> np.ndarray:
+        """s38000 (``anlu``) implementation.
+
+        Windows run through the query half of the model's forward with the
+        cached reference memory; the output is the model's last hidden layer
+        (``query_local_embeddings``) mean-pooled per window — the layer the
+        detection head itself reads, so it best fits retrieval. Windows are
+        normalized with the full-series statistics (``full_query_shared``).
+        Multi-channel input is embedded per channel and concatenated (the
+        published model is univariate).
+        """
         if not self._channels:
-            raise RuntimeError("call set_reference() before embed_windows()")
+            raise RuntimeError("call set_reference() before embed()")
+        layer = self.layer
         Z = np.asarray(Z, dtype=np.float32)
+        Cref = len(self._channels)
         if Z.ndim == 3:
             M, W, C = Z.shape
         elif Z.ndim == 2:
             M, dim = Z.shape
-            if (self.win_size_hint and dim != self.win_size_hint
-                    and dim % self.win_size_hint == 0):
-                W = self.win_size_hint
-                C = dim // W
+            if Cref > 1:
+                if dim % Cref != 0:
+                    raise ValueError(
+                        f"flattened windows have dim={dim}, not divisible by "
+                        f"the reference channel count {Cref}")
+                W, C = dim // Cref, Cref
             else:
                 W, C = dim, 1
             Z = Z.reshape(M, W, C)
         else:
             raise ValueError(f"Z must be (M, W), (M, W*C) or (M, W, C); got {Z.shape}")
-        if C != len(self._channels):
+        if C != Cref:
             raise ValueError(
                 f"windows have {C} channels but the reference was set with "
-                f"{len(self._channels)}; call set_reference() with matching channels")
-        bs = int(batch_size or self.batch_size)
+                f"{Cref}; call set_reference() with matching channels")
         parts = [
-            self._embed_channel(Z[:, :, c], self._channels[c], layer, normalize, bs)
+            self._embed_channel(Z[:, :, c], self._channels[c], layer, True,
+                                self.batch_size)
             for c in range(C)
         ]
         return parts[0] if C == 1 else np.concatenate(parts, axis=1)
