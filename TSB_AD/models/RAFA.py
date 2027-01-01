@@ -76,7 +76,9 @@ class RAFA(BaseDetector):
     Parameters
     ----------
     slidingWindow : int
-        Window length W (timesteps).
+        Requested window length W (timesteps). For each series or chunk, W is
+        reduced when needed to target ``min_number_windows`` non-overlapping
+        windows, estimated with stride == W. The actual ``step`` is unchanged.
     n_neighbors : int
         Number of genuine nearest neighbours ``k`` used for calibration
         (default 5).
@@ -146,10 +148,17 @@ class RAFA(BaseDetector):
     enable_pca : bool
         Apply PCA before ingestion and to every query (default False). When
         embeddings are enabled, the order is embeddings -> PCA in both paths.
-    pca_components : int
-        Maximum number of highest-variance PCA components to retain (default
-        50). The actual count is capped at the number of windows and features.
+    pca_ratio : float
+        Portion of the active window size used for the highest-variance PCA
+        components, in ``(0, 1]`` (default 0.5). For example, window 100 and
+        ratio 0.5 retain 50 components. The actual count is capped at the
+        number of windows and features.
     """
+
+    # Global sizing target, intentionally not a constructor parameter.
+    # Window selection estimates non-overlapping windows with stride == W;
+    # the actual ``step`` used to build windows is left unchanged.
+    min_number_windows = 100
 
     def __init__(self, slidingWindow=100, n_neighbors=100,
                  radius_percentile=0.15, calib_samples=1000,
@@ -159,7 +168,7 @@ class RAFA(BaseDetector):
                  chunk_size=None, debug_csv=None,
                  global_normalize=True,
                  embeddings=False, embedding_model="anlu",
-                 enable_pca=False, pca_components=50):
+                 enable_pca=False, pca_ratio=0.5):
         super().__init__(contamination=contamination)
         # Default ON: z-score the WHOLE series (global mean/std per feature)
         # before windowing, so every window — at ingest AND scoring time —
@@ -177,9 +186,9 @@ class RAFA(BaseDetector):
         self.embedding_model = str(embedding_model)
         self._ft = None
         self.enable_pca = bool(enable_pca)
-        self.pca_components = int(pca_components)
-        if self.pca_components < 1:
-            raise ValueError("pca_components must be at least 1")
+        self.pca_ratio = float(pca_ratio)
+        if not 0.0 < self.pca_ratio <= 1.0:
+            raise ValueError("pca_ratio must be in the interval (0, 1]")
         self._pca = None
         self._pca_transform = None
         # Optional debug dump: if set to a path, append one row per scored
@@ -204,6 +213,7 @@ class RAFA(BaseDetector):
         if not (self.use_density or self.use_distance_in_radius or self.use_knn_dist):
             self.use_density = True
         self.slidingWindow = int(slidingWindow)
+        self._requested_slidingWindow = self.slidingWindow
         self.n_neighbors = int(n_neighbors)
         self.radius_percentile = float(radius_percentile)
         self.calib_samples = int(calib_samples)
@@ -221,6 +231,30 @@ class RAFA(BaseDetector):
         self._calib_med = None
         self._median_s_in_r = None
         self._k_calibrated = None
+
+    def _adjust_window_size(self, n):
+        """Reduce W to target non-overlapping windows, without changing step.
+
+        Sizing uses ``n // W`` with stride equal to W, as requested. Window 1
+        is the lower bound so short series are not discarded by this rule.
+        """
+        min_windows = int(self.min_number_windows)
+        if min_windows < 1:
+            raise ValueError("min_number_windows must be at least 1")
+        if self._requested_slidingWindow < 1:
+            raise ValueError("slidingWindow must be at least 1")
+        n = int(n)
+        max_window = max(1, n // min_windows)
+        adjusted = min(self._requested_slidingWindow, max_window)
+        previous = self.slidingWindow
+        self.slidingWindow = adjusted
+        if adjusted != previous:
+            print(
+                f"RAFA: slidingWindow {previous} -> {adjusted} for length {n}; "
+                f"min_number_windows={min_windows} uses stride=W for sizing "
+                f"only (actual step={self.step}).",
+                flush=True,
+            )
 
     def _make_windows(self, X):
         """Strided windows of the raw series (no normalization).
@@ -294,7 +328,8 @@ class RAFA(BaseDetector):
             raise ValueError("PCA calibration requires finite window values")
         if self.embeddings:
             Z = self._embed(Z)
-        n_components = min(self.pca_components, Z.shape[0], Z.shape[1])
+        ratio_components = max(1, int(self.slidingWindow * self.pca_ratio))
+        n_components = min(ratio_components, Z.shape[0], Z.shape[1])
         pca = PCA(n_components=n_components, random_state=0)
         transformed = pca.fit_transform(Z)
         if not np.isfinite(transformed).all():
@@ -674,6 +709,7 @@ class RAFA(BaseDetector):
         elif X.ndim != 2:
             raise ValueError(f"X must be 1D (n,) or 2D (n, d); got shape {X.shape}")
         n = X.shape[0]
+        self.slidingWindow = self._requested_slidingWindow
         if self.global_normalize:
             X = self._global_normalize(X)
         if self.embeddings:
@@ -712,6 +748,7 @@ class RAFA(BaseDetector):
         """
         X = np.asarray(X, dtype=np.float64)
         n = X.shape[0]
+        self._adjust_window_size(n)
         # FAIL FAST: calibration needs >= 2 genuinely (W-separated) windows,
         # i.e. starts 0 and W must both fit => n >= 2W. Series shorter than
         # that cannot be scored — tell the caller up front.
@@ -720,8 +757,7 @@ class RAFA(BaseDetector):
                 f"series length {n} is too short for RAFA window "
                 f"{self.slidingWindow}: at least {2 * self.slidingWindow} "
                 f"samples are required so every window has a non-overlapping "
-                f"genuine neighbour for calibration. Use a smaller "
-                f"slidingWindow or provide a longer series.")
+                f"genuine neighbour for calibration. Provide a longer series.")
         # ---- 1) window the chunk (one matrix) --------------------------- #
         Z, idx = self._make_windows(X)
         gidx = np.asarray(idx)  # window start positions within this chunk
