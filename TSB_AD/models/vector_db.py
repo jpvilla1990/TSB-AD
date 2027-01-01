@@ -61,9 +61,9 @@ class VectorDB:
 
     # ------------------------------------------------------------------ #
     def close(self):
-        """Release the Chroma client and drop the sqlite handle."""
+        """Release the Chroma client and stop its system."""
         try:
-            self._client.clear_system_cache()
+            self._client.close()
         except Exception:
             pass
         self._collection = None
@@ -132,22 +132,29 @@ class VectorDB:
         per element); this keeps peak memory proportional to the numpy
         array itself and avoids allocator high-water-mark growth.
         """
-        Z = np.atleast_2d(np.ascontiguousarray(Z, dtype=np.float32))
-        Z = self._embed(Z)
-        rng = np.random.default_rng(0)
-        Z = Z + rng.normal(0.0, 1e-5, size=Z.shape).astype(np.float32)
-        M, dim = Z.shape
-        if batch_size is None:
-            batch_size = max(1, min(2000, 2_000_000 // max(1, dim)))
+        Z = np.atleast_2d(np.asarray(Z))
+        M = Z.shape[0]
         if ids is None:
             ids = [str(i) for i in range(M)]
         elif len(ids) != M:
             raise ValueError(f"ids length {len(ids)} != number of rows {M}")
+        if batch_size is None:
+            if M:
+                sample = np.ascontiguousarray(Z[:1], dtype=np.float32)
+                dim = self._embed(sample).shape[1]
+            else:
+                dim = Z.shape[1]
+            batch_size = max(1, min(2000, 2_000_000 // max(1, dim)))
+        rng = np.random.default_rng(0)
         for s in range(0, M, batch_size):
             e = min(s + batch_size, M)
+            batch = np.ascontiguousarray(Z[s:e], dtype=np.float32)
+            batch = self._embed(batch)
+            batch = batch + rng.normal(
+                0.0, 1e-5, size=batch.shape).astype(np.float32)
             self._collection.add(
                 ids=ids[s:e],
-                embeddings=Z[s:e],
+                embeddings=batch,
             )
 
     # ------------------------------------------------------------------ #
@@ -180,10 +187,14 @@ class VectorDB:
         results are identical while peak memory stays proportional to the
         numpy batch instead of Python float objects.
         """
-        Z = np.atleast_2d(np.ascontiguousarray(Z, dtype=np.float64))
-        Z = np.ascontiguousarray(self._embed(Z), dtype=np.float64)
-        M, dim = Z.shape
+        Z = np.atleast_2d(np.asarray(Z))
+        M = Z.shape[0]
         if batch_size is None:
+            if M:
+                sample = np.ascontiguousarray(Z[:1], dtype=np.float64)
+                dim = self._embed(sample).shape[1]
+            else:
+                dim = Z.shape[1]
             batch_size = max(1, min(512, 2_000_000 // max(1, dim)))
         count = int(self._collection.count())
         if count == 0:
@@ -198,6 +209,8 @@ class VectorDB:
 
         for s in range(0, M, batch_size):
             e = min(s + batch_size, M)
+            batch = np.ascontiguousarray(Z[s:e], dtype=np.float64)
+            batch = self._embed(batch)
             # Chroma builds/refreshes its HNSW index in the background; a query
             # racing the build can raise RuntimeError (e.g. on fragmented
             # graphs). Retry the same Chroma query with backoff; if it still
@@ -209,7 +222,7 @@ class VectorDB:
                     result = self._collection.query(
                         n_results=k_fetch,
                         query_embeddings=np.ascontiguousarray(
-                            Z[s:e], dtype=np.float32),
+                            batch, dtype=np.float32),
                         include=["distances"],
                     )
                     break

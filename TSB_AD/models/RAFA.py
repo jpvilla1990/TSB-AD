@@ -63,6 +63,7 @@ import shutil
 import tempfile
 
 import numpy as np
+from sklearn.decomposition import PCA
 
 from .base import BaseDetector
 from .FT import FT
@@ -135,12 +136,19 @@ class RAFA(BaseDetector):
         Enable foundation-model embeddings (default False). When True, every
         window is embedded with the foundation model before ingest, and
         queries are embedded identically at retrieval, so all vector-DB
-        distances are measured in the embedding space. The whole
-        implementation lives in :mod:`TSB_AD.models.FT`.
+        distances are measured in the embedding space. With ``enable_pca``,
+        RAFA applies embeddings before PCA itself; otherwise VectorDB applies
+        them. The whole implementation lives in :mod:`TSB_AD.models.FT`.
     embedding_model : str
         Foundation model name, passed straight to ``FT`` (see
         :mod:`TSB_AD.models.FT`); valid names are ``FT.VALID_MODELS``
         (currently ``"anlu"``).
+    enable_pca : bool
+        Apply PCA before ingestion and to every query (default False). When
+        embeddings are enabled, the order is embeddings -> PCA in both paths.
+    pca_components : int
+        Maximum number of highest-variance PCA components to retain (default
+        50). The actual count is capped at the number of windows and features.
     """
 
     def __init__(self, slidingWindow=100, n_neighbors=100,
@@ -150,7 +158,8 @@ class RAFA(BaseDetector):
                  use_knn_dist=False, knn_k=50,
                  chunk_size=None, debug_csv=None,
                  global_normalize=True,
-                 embeddings=False, embedding_model="anlu"):
+                 embeddings=False, embedding_model="anlu",
+                 enable_pca=False, pca_components=50):
         super().__init__(contamination=contamination)
         # Default ON: z-score the WHOLE series (global mean/std per feature)
         # before windowing, so every window — at ingest AND scoring time —
@@ -159,14 +168,20 @@ class RAFA(BaseDetector):
         self.global_normalize = bool(global_normalize)
         # ---- embedding mode (default OFF; opt-in via embeddings=True) ---- #
         # When on, windows are embedded with a foundation model BEFORE ingest
-        # and queries are embedded the same way at retrieval (VectorDB applies
-        # the embedding function at BOTH times), so all Chroma distances are
-        # measured in the embedding space. RAFA only holds the on/off flag and
+        # and queries are embedded the same way at retrieval. VectorDB applies
+        # the embedding function in the non-PCA path; the PCA path applies it
+        # before fitting and transforming. RAFA only holds the on/off flag and
         # the model name; the whole implementation lives in FT
         # (TSB_AD/models/FT.py) — see _embed() below.
         self.embeddings = bool(embeddings)
         self.embedding_model = str(embedding_model)
         self._ft = None
+        self.enable_pca = bool(enable_pca)
+        self.pca_components = int(pca_components)
+        if self.pca_components < 1:
+            raise ValueError("pca_components must be at least 1")
+        self._pca = None
+        self._pca_transform = None
         # Optional debug dump: if set to a path, append one row per scored
         # series (n_samples, n_windows, k_inference) to that CSV.
         self.debug_csv = debug_csv
@@ -239,7 +254,7 @@ class RAFA(BaseDetector):
                 f"series length {n} is too short for RAFA window size {ws}")
         idx = np.arange(0, n - ws + 1, self.step)   # strided window starts
         if d == 1:
-            Z = X[np.add.outer(idx, np.arange(ws))].copy()
+            Z = np.lib.stride_tricks.sliding_window_view(X, ws)[idx].copy()
         else:
             # Multivariate: each window is (ws, d) → flatten to (ws*d,)
             wv = np.lib.stride_tricks.sliding_window_view(X, ws, axis=0)
@@ -255,10 +270,55 @@ class RAFA(BaseDetector):
         The ONE embedding function in RAFA: the implementation is just
         ``model.embed`` and lives in FT (TSB_AD/models/FT.py), which
         dispatches on the chosen ``embedding_model``. VectorDB applies this
-        at BOTH ingest and query time, so stored vectors and queries live in
-        the same embedding space.
+        at ingest and query time in the non-PCA path; the PCA path applies it
+        before PCA so stored vectors and queries live in the same space.
         """
         return self._ft.embed(Z)
+
+    # ------------------------------------------------------------------ #
+    def pca_calibration(self, Z):
+        """Fit PCA on all windows and return ``(transform, transformed_Z)``.
+
+        When embeddings are enabled, PCA is fitted on the embedded windows.
+        sklearn orders components by decreasing explained variance, so the
+        retained components are the highest-variance ones. The returned
+        callable accepts new raw windows and applies optional embeddings
+        before the fitted PCA transform.
+        """
+        self._pca = None
+        self._pca_transform = None
+        Z = np.atleast_2d(np.asarray(Z))
+        if Z.shape[0] == 0 or Z.shape[1] == 0:
+            raise ValueError("PCA calibration requires a non-empty 2D window matrix")
+        if not np.isfinite(Z).all():
+            raise ValueError("PCA calibration requires finite window values")
+        if self.embeddings:
+            Z = self._embed(Z)
+        n_components = min(self.pca_components, Z.shape[0], Z.shape[1])
+        pca = PCA(n_components=n_components, random_state=0)
+        transformed = pca.fit_transform(Z)
+        if not np.isfinite(transformed).all():
+            raise RuntimeError("PCA produced non-finite transformed windows")
+        embed = self._embed if self.embeddings else None
+
+        def transform(new_Z):
+            new_Z = np.atleast_2d(np.asarray(new_Z))
+            if embed is not None:
+                new_Z = embed(new_Z)
+            return pca.transform(new_Z)
+
+        self._pca = pca
+        self._pca_transform = transform
+        return transform, transformed
+
+    def _query_space(self, Z):
+        """Put raw query windows in the same space as the ingested rows."""
+        if not self.enable_pca:
+            return Z
+        if self._pca_transform is None:
+            raise RuntimeError("pca_calibration must run before PCA queries")
+        Z = np.atleast_2d(np.asarray(Z))
+        return self._pca_transform(Z)
 
     # ------------------------------------------------------------------ #
     def _k_for(self, M):
@@ -302,6 +362,7 @@ class RAFA(BaseDetector):
         """
         Z = np.asarray(Z, dtype=np.float64)
         gidx = np.asarray(gidx, dtype=np.int64)
+        Z = self._query_space(Z)
         W = self.slidingWindow
         M = Z.shape[0]
         self._k_calibrated = self._k_for(M)
@@ -415,6 +476,7 @@ class RAFA(BaseDetector):
 
         The score range is [0, 1]; higher is more anomalous.
         """
+        Z = self._query_space(Z)
         M = Z.shape[0]
         W = self.slidingWindow  # timestep units (Z may be (M, d*W) when multivariate)
         if self._k_calibrated is None:
@@ -436,7 +498,7 @@ class RAFA(BaseDetector):
         mean_dist_all = np.full(M, np.nan)
         best = {}  # row -> (cand, d): last successful Chroma candidates for
         # rows awaiting a larger-k re-query (top-k truncated inside radius)
-        dall = {}  # row -> full genuine d_knn array of its LAST fetch (debug)
+        dall = {} if self.debug_csv else None  # full genuine distances (debug only)
         cur_k = k_fetch
         while True:
             todo = np.where(~resolved)[0]
@@ -467,7 +529,7 @@ class RAFA(BaseDetector):
                 genuine = (cand != gidx[i]) & (np.abs(cand - gidx[i]) >= W)
                 cand = cand[genuine]
                 d = d[genuine]
-                if d.size > 0:
+                if d.size > 0 and dall is not None:
                     dall[i] = d  # keeps the LAST (largest-k) fetch per row
                 if d.size == 0:
                     resolved[i] = True
@@ -631,8 +693,9 @@ class RAFA(BaseDetector):
     def fit_chunk(self, X):
         """Build the self-reference index, calibrate, and score one chunk.
 
-        Flow: window the chunk -> ingest all windows into ONE Chroma DB ->
-        calibrate k, radius and baselines BY QUERYING THAT DB (<= 1000
+        Flow: window the chunk -> optional embeddings + PCA calibration ->
+        ingest all transformed windows into ONE Chroma DB -> calibrate k,
+        radius and baselines BY QUERYING THAT DB (<= 1000
         sampled rows, same genuine-neighbour filter as inference) -> score
         every window against the collection with the calibrated k.
 
@@ -662,14 +725,18 @@ class RAFA(BaseDetector):
         # ---- 1) window the chunk (one matrix) --------------------------- #
         Z, idx = self._make_windows(X)
         gidx = np.asarray(idx)  # window start positions within this chunk
-        # ---- 2) ingest ALL window rows into ONE vector DB --------------- #
-        self.ingest_series(Z, gidx)
-        # ---- 3) calibrate (k + radius + baselines) via the vector DB ---- #
-        # (n < 2W already raised above, so calibration always has at least
-        # one genuine (W-separated) neighbour pair to work with.)
-        self._calibrate_pooled(Z, gidx)
-        # ---- 4) score every window against the collection --------------- #
         try:
+            ingest_Z = Z
+            if self.enable_pca:
+                # Fit on ALL windows before ingestion; queries reuse this fit.
+                _, ingest_Z = self.pca_calibration(Z)
+            # ---- 2) ingest ALL window rows into ONE vector DB ----------- #
+            self.ingest_series(ingest_Z, gidx)
+            # ---- 3) calibrate (k + radius + baselines) via the vector DB  #
+            # (n < 2W already raised above, so calibration always has at least
+            # one genuine (W-separated) neighbour pair to work with.)
+            self._calibrate_pooled(Z, gidx)
+            # ---- 4) score every window against the collection ----------- #
             win_score = self._score_all_windows(Z, gidx)
         finally:
             self._close_db()  # release the DB regardless of scoring outcome
@@ -735,15 +802,19 @@ class RAFA(BaseDetector):
         Parameters
         ----------
         Z : array-like, shape (M, dim)
-            Raw windows to ingest.
+            Windows to ingest. These are already PCA-transformed when
+            ``enable_pca=True``; otherwise VectorDB applies embeddings itself.
         gidx : array-like of int, shape (M,)
             GLOBAL window start positions used as the ingestion IDs.
         """
+        if self.enable_pca and self._pca_transform is None:
+            raise RuntimeError("pca_calibration must run before PCA ingestion")
         gidx = np.asarray(gidx)
         self._db_dir = tempfile.mkdtemp(prefix="rafa_")
         self._run_id = os.path.basename(self._db_dir)
-        self._db = VectorDB(path=self._db_dir,
-                            embedding_fn=self._embed if self.embeddings else None)
+        embedding_fn = (self._embed if self.embeddings and not self.enable_pca
+                        else None)
+        self._db = VectorDB(path=self._db_dir, embedding_fn=embedding_fn)
         # Chroma rejects names with trailing non-alphanumerics (mkdtemp
         # produces e.g. "rafa_bho89x1_"); strip trailing underscores.
         self._db.set_collection(name=self._run_id.rstrip("_"))
@@ -847,4 +918,6 @@ class RAFA(BaseDetector):
         """Release the Chroma client, the FT backend and the temp DB directory."""
         self._close_db()
         self._ft = None
+        self._pca = None
+        self._pca_transform = None
 

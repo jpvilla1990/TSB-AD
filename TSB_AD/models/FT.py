@@ -794,8 +794,9 @@ class FT:
         need no series take ``X=None``.
     device : str or None
         Torch device; None picks CUDA when available, else CPU.
-    batch_size : int
-        Forward batch size for window embedding (default 64).
+    batch_size : int or None
+        Forward batch size for window embedding. If None, uses the
+        ANLU_BATCH_SIZE environment variable, defaulting to 64.
     checkpoint : str or None
         Optional local path to the s38000 ``model.safetensors`` (file or
         containing directory). Default: automatic HF download with SHA256
@@ -818,7 +819,7 @@ class FT:
     VALID_MODELS = ("anlu",)
     VALID_LAYERS = ("local", "anomaly", "encoder")
 
-    def __init__(self, model_name="anlu", X=None, device=None, batch_size=64,
+    def __init__(self, model_name="anlu", X=None, device=None, batch_size=None,
                  checkpoint=None, cache_dir=None, reference_size=10000,
                  layer="local", load=True):
         name = str(model_name).lower()
@@ -834,6 +835,8 @@ class FT:
         if device is None:
             device = "cuda" if torch.cuda.is_available() else "cpu"
         self.device = torch.device(device)
+        if batch_size is None:
+            batch_size = int(os.environ.get("ANLU_BATCH_SIZE", "64"))
         self.batch_size = int(batch_size)
         self.checkpoint = checkpoint
         self.cache_dir = cache_dir
@@ -930,7 +933,7 @@ class FT:
         bs = max(1, int(batch_size or self.batch_size))
         mu_t = torch.tensor(channel["mu"], dtype=torch.float32, device=self.device)
         eta_t = torch.tensor(channel["eta"], dtype=torch.float32, device=self.device)
-        out = []
+        out = None
         with torch.inference_mode():
             for s in range(0, M, bs):
                 zb = torch.from_numpy(Z2d[s:s + bs]).unsqueeze(-1).to(self.device)
@@ -950,8 +953,11 @@ class FT:
                 else:
                     raise ValueError(
                         f"unknown layer {layer!r}; expected one of {self.VALID_LAYERS}")
-                out.append(emb.detach().cpu().numpy().astype(np.float32))
-        result = np.concatenate(out, axis=0) if out else np.zeros((0, 0), dtype=np.float32)
+                emb = emb.detach().cpu().numpy().astype(np.float32)
+                if out is None:
+                    out = np.empty((M, emb.shape[1]), dtype=np.float32)
+                out[s:s + emb.shape[0]] = emb
+        result = out if out is not None else np.zeros((0, 0), dtype=np.float32)
         if not np.isfinite(result).all():
             raise RuntimeError("FT.embed produced non-finite embeddings")
         return result
