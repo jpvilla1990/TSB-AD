@@ -413,6 +413,11 @@ class VectorDB:
         contained in (running top-k ∪ new shard's top-k), so folding
         shards in one at a time is exact.  Invalid slots (padded
         -1/NaN) sort last via +inf.
+
+        Memory bound: the inputs are at most (B, 2k) columns combined,
+        and the output is ALWAYS exactly (B, k) — everything beyond the
+        top-k is discarded here — so the running arrays never grow with
+        the shard count, no matter how many shards are folded in.
         """
         ids = np.concatenate([run_ids, sids], axis=1)
         dists = np.concatenate([run_dists, sdists], axis=1)
@@ -435,6 +440,11 @@ class VectorDB:
                 axis=1)
             out_dists = np.concatenate(
                 [out_dists, np.full((ids.shape[0], pad), np.inf)], axis=1)
+        # Hard guarantee: never return more than k neighbours — the rest
+        # is discarded above, so folding N shards costs O(k) memory, not
+        # O(N*k).  Fails loudly if this ever regresses.
+        assert out_ids.shape[1] == k and out_dists.shape[1] == k, (
+            f"_merge_topk returned width {out_ids.shape[1]}, expected {k}")
         return out_ids, out_dists
 
     # ------------------------------------------------------------------ #
