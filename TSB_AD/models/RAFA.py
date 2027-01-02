@@ -65,6 +65,7 @@ import tempfile
 import numpy as np
 
 from .base import BaseDetector
+from .FT import FT
 from .vector_db import VectorDB
 
 
@@ -74,7 +75,9 @@ class RAFA(BaseDetector):
     Parameters
     ----------
     slidingWindow : int
-        Window length W (timesteps).
+        Window length W (timesteps), kept unchanged. When the estimated
+        non-overlapping window count ``n // W`` is below
+        ``min_number_windows``, only the kNN-distance component is used.
     n_neighbors : int
         Number of genuine nearest neighbours ``k`` used for calibration
         (default 5).
@@ -130,7 +133,37 @@ class RAFA(BaseDetector):
 
         The final score is the MEAN of the enabled components; if all
         three are disabled, density is re-enabled so a run never degrades.
+    embeddings : bool
+        Enable foundation-model embeddings (default False). When True, every
+        window is embedded with the foundation model before ingest, and
+        queries are embedded identically at retrieval, so all vector-DB
+        distances are measured in the embedding space. The whole
+        implementation lives in :mod:`TSB_AD.models.FT`.
+    embedding_model : str
+        Foundation model name, passed straight to ``FT`` (see
+        :mod:`TSB_AD.models.FT`); valid names are ``FT.VALID_MODELS``
+        (currently ``"anlu"``).
+    embedding_pool : str
+        Per-window hidden-state pooling passed to ``FT``: ``"mean"``
+        (default) averages token and channel axes; ``"flatten"`` preserves
+        all hidden values (``T * width`` per channel for ``local`` and
+        ``anomaly``).
+    max_ram_gb : float, optional
+        RAM budget for the vector DB (GB).  When set, the window stride
+        is recalculated so the number of stored windows — spaced across
+        the WHOLE series span — keeps the estimated HNSW index within
+        the budget (``dim * 4 bytes * 2.0`` per vector).  The same
+        subsampled window set is ingested, calibrated and scored, so
+        both memory and runtime stay bounded.  None keeps the base
+        ``step`` unchanged (default).
     """
+
+    # Global score-selection target, intentionally not a constructor parameter.
+    # The estimate uses stride == W; window size and the actual step are fixed.
+    min_number_windows = 5
+    # Conservative per-vector memory estimate for the HNSW index: raw
+    # float32 bytes (dim * 4) times an overhead factor for the graph links.
+    _HNSW_OVERHEAD_FACTOR = 2.0
 
     def __init__(self, slidingWindow=100, n_neighbors=100,
                  radius_percentile=0.15, calib_samples=1000,
@@ -138,13 +171,32 @@ class RAFA(BaseDetector):
                  use_density=True, use_distance_in_radius=False,
                  use_knn_dist=False, knn_k=50,
                  chunk_size=None, debug_csv=None,
-                 global_normalize=True):
+                 global_normalize=True,
+                 embeddings=False, embedding_model="anlu",
+                 embedding_pool="mean", max_ram_gb=None):
         super().__init__(contamination=contamination)
         # Default ON: z-score the WHOLE series (global mean/std per feature)
         # before windowing, so every window — at ingest AND scoring time —
         # sees globally-normalized values. Set False to restore the original
         # raw-amplitude behaviour.
         self.global_normalize = bool(global_normalize)
+        # ---- embedding mode (default OFF; opt-in via embeddings=True) ---- #
+        # When on, windows are embedded with a foundation model BEFORE ingest
+        # and queries are embedded the same way at retrieval (VectorDB applies
+        # the embedding function at BOTH times), so all Chroma distances are
+        # measured in the embedding space. RAFA only holds the on/off flag and
+        # model options; the whole implementation lives in FT
+        # (TSB_AD/models/FT.py) — see _embed() below.
+        self.embeddings = bool(embeddings)
+        self.embedding_model = str(embedding_model)
+        self.embedding_pool = str(embedding_pool).lower()
+        self.max_ram_gb = max_ram_gb
+        self._emb_dim = None   # probed embedding dim, cached per fit()
+        if self.embedding_pool not in FT.VALID_POOLS:
+            raise ValueError(
+                f"embedding_pool={embedding_pool!r} is not supported; "
+                f"valid pools: {', '.join(FT.VALID_POOLS)}")
+        self._ft = None
         # Optional debug dump: if set to a path, append one row per scored
         # series (n_samples, n_windows, k_inference) to that CSV.
         self.debug_csv = debug_csv
@@ -166,6 +218,7 @@ class RAFA(BaseDetector):
         self.knn_k = max(1, int(knn_k))
         if not (self.use_density or self.use_distance_in_radius or self.use_knn_dist):
             self.use_density = True
+        self._knn_only_fallback = False
         self.slidingWindow = int(slidingWindow)
         self.n_neighbors = int(n_neighbors)
         self.radius_percentile = float(radius_percentile)
@@ -185,6 +238,67 @@ class RAFA(BaseDetector):
         self._median_s_in_r = None
         self._k_calibrated = None
 
+    def _set_knn_only_fallback(self, n):
+        """Use kNN-only scoring below the estimated window-count target.
+
+        The count is ``n // W`` (stride equal to W for estimation only).
+        Window size and the actual window step remain unchanged.
+        """
+        min_windows = int(self.min_number_windows)
+        if min_windows < 1:
+            raise ValueError("min_number_windows must be at least 1")
+        if self.slidingWindow < 1:
+            raise ValueError("slidingWindow must be at least 1")
+        estimated_windows = int(n) // self.slidingWindow
+        self._knn_only_fallback = estimated_windows < min_windows
+        if self._knn_only_fallback:
+            print(
+                f"RAFA: length {int(n)} gives {estimated_windows} estimated "
+                f"windows at slidingWindow={self.slidingWindow}, below "
+                f"min_number_windows={min_windows}; using only the "
+                f"kNN-distance score (actual step={self.step}).",
+                flush=True,
+            )
+
+    def _vector_dim(self, d):
+        """Dimension of one stored vector: the embedding dim when embeddings
+        are on (probed once per fit through FT), else the raw flattened
+        window dim (W * d)."""
+        if not self.embeddings:
+            return self.slidingWindow * d
+        if self._emb_dim is None:
+            W = self.slidingWindow
+            probe = np.zeros((1, W * d), dtype=np.float32)
+            self._emb_dim = int(self._ft.embed(probe).shape[1])
+        return self._emb_dim
+
+    def _budget_step(self, n, d):
+        """Effective window stride under the vector-DB RAM budget.
+
+        When ``max_ram_gb`` is set, the stored-window count is capped so
+        the estimated HNSW index fits the budget; the stride is increased
+        until the count fits, spacing the windows across the WHOLE series
+        span.  Returns ``self.step`` unchanged when the budget is not
+        binding (or no budget is set).
+        """
+        step = self.step
+        if self.max_ram_gb is None:
+            return step
+        ws = self.slidingWindow
+        dim = self._vector_dim(d)
+        bytes_per_vec = dim * 4 * self._HNSW_OVERHEAD_FACTOR
+        max_windows = max(2, int(self.max_ram_gb * 1024**3 / bytes_per_vec))
+        m0 = (n - ws) // step + 1
+        if m0 <= max_windows:
+            return step
+        new_step = max(step, -(-(n - ws) // max_windows))   # ceil division
+        m1 = (n - ws) // new_step + 1
+        print(f"RAFA: vector-DB budget {self.max_ram_gb:g}GB, dim={dim} -> "
+              f"max {max_windows} windows; stride {step} -> {new_step} "
+              f"({m0} -> {m1} windows spanning the whole series)",
+              flush=True)
+        return new_step
+
     def _make_windows(self, X):
         """Strided windows of the raw series (no normalization).
 
@@ -192,8 +306,11 @@ class RAFA(BaseDetector):
           - 1D array of shape (n,) for a univariate series
           - 2D array of shape (n, d) for a multivariate series (d channels)
 
-        Windows are taken every ``self.step``-th start (default 25; set
-        step=1 for all contiguous windows).
+        Windows are taken every ``step``-th start (default 25; set
+        step=1 for all contiguous windows).  When ``max_ram_gb`` is set,
+        the stride is increased by :meth:`_budget_step` so the window
+        count fits the vector-DB RAM budget, spacing the windows across
+        the whole span.
 
         Returns (Z, idx) where Z has shape (M, W) for univariate input or
         (M, d*W) for multivariate input (each d×W window flattened), and
@@ -215,9 +332,10 @@ class RAFA(BaseDetector):
         if n < ws:
             raise ValueError(
                 f"series length {n} is too short for RAFA window size {ws}")
-        idx = np.arange(0, n - ws + 1, self.step)   # strided window starts
+        step = self._budget_step(n, d)
+        idx = np.arange(0, n - ws + 1, step)   # strided window starts
         if d == 1:
-            Z = X[np.add.outer(idx, np.arange(ws))].copy()
+            Z = np.lib.stride_tricks.sliding_window_view(X, ws)[idx].copy()
         else:
             # Multivariate: each window is (ws, d) → flatten to (ws*d,)
             wv = np.lib.stride_tricks.sliding_window_view(X, ws, axis=0)
@@ -225,6 +343,18 @@ class RAFA(BaseDetector):
         # Raw (un-normalized) window rows — calibration and scoring both
         # operate on the raw values.
         return Z.astype(np.float64, copy=False), idx
+
+    # ------------------------------------------------------------------ #
+    def _embed(self, Z):
+        """Embed raw windows with the foundation model.
+
+        The ONE embedding function in RAFA: the implementation is just
+        ``model.embed`` and lives in FT (TSB_AD/models/FT.py), which
+        dispatches on the chosen ``embedding_model``. VectorDB applies this
+        at BOTH ingest and query time, so stored vectors and queries live in
+        the same embedding space.
+        """
+        return self._ft.embed(Z)
 
     # ------------------------------------------------------------------ #
     def _k_for(self, M):
@@ -402,7 +532,7 @@ class RAFA(BaseDetector):
         mean_dist_all = np.full(M, np.nan)
         best = {}  # row -> (cand, d): last successful Chroma candidates for
         # rows awaiting a larger-k re-query (top-k truncated inside radius)
-        dall = {}  # row -> full genuine d_knn array of its LAST fetch (debug)
+        dall = {} if self.debug_csv else None  # full genuine distances (debug only)
         cur_k = k_fetch
         while True:
             todo = np.where(~resolved)[0]
@@ -433,7 +563,7 @@ class RAFA(BaseDetector):
                 genuine = (cand != gidx[i]) & (np.abs(cand - gidx[i]) >= W)
                 cand = cand[genuine]
                 d = d[genuine]
-                if d.size > 0:
+                if d.size > 0 and dall is not None:
                     dall[i] = d  # keeps the LAST (largest-k) fetch per row
                 if d.size == 0:
                     resolved[i] = True
@@ -535,6 +665,8 @@ class RAFA(BaseDetector):
         # restriction) vs. the calibration median in-radius distance.
         knn_dist_score = np.clip(mean_dist_all / self._calib_med - 1.0, 0.0, 1.0)
         knn_dist_score = np.where(np.isfinite(knn_dist_score), knn_dist_score, 1.0)
+        if self._knn_only_fallback:
+            return knn_dist_score
         parts = [p for p, on in ((dens_score, self.use_density),
                                  (dist_score, self.use_distance_in_radius),
                                  (knn_dist_score, self.use_knn_dist)) if on]
@@ -578,8 +710,14 @@ class RAFA(BaseDetector):
         elif X.ndim != 2:
             raise ValueError(f"X must be 1D (n,) or 2D (n, d); got shape {X.shape}")
         n = X.shape[0]
+        self._knn_only_fallback = False
+        self._emb_dim = None   # re-probe the embedding dim for this fit
         if self.global_normalize:
             X = self._global_normalize(X)
+        if self.embeddings:
+            # FT owns everything model-specific (series/reference setup
+            # included); RAFA only hands it the model name and the series.
+            self._ft = FT(self.embedding_model, X, pool=self.embedding_pool)
         if self.chunk_size is None:
             self.decision_scores_ = self.fit_chunk(X)
         else:
@@ -611,6 +749,7 @@ class RAFA(BaseDetector):
         """
         X = np.asarray(X, dtype=np.float64)
         n = X.shape[0]
+        self._set_knn_only_fallback(n)
         # FAIL FAST: calibration needs >= 2 genuinely (W-separated) windows,
         # i.e. starts 0 and W must both fit => n >= 2W. Series shorter than
         # that cannot be scored — tell the caller up front.
@@ -619,22 +758,21 @@ class RAFA(BaseDetector):
                 f"series length {n} is too short for RAFA window "
                 f"{self.slidingWindow}: at least {2 * self.slidingWindow} "
                 f"samples are required so every window has a non-overlapping "
-                f"genuine neighbour for calibration. Use a smaller "
-                f"slidingWindow or provide a longer series.")
+                f"genuine neighbour for calibration. Provide a longer series.")
         # ---- 1) window the chunk (one matrix) --------------------------- #
         Z, idx = self._make_windows(X)
         gidx = np.asarray(idx)  # window start positions within this chunk
-        # ---- 2) ingest ALL window rows into ONE vector DB --------------- #
-        self.ingest_series(Z, gidx)
-        # ---- 3) calibrate (k + radius + baselines) via the vector DB ---- #
-        # (n < 2W already raised above, so calibration always has at least
-        # one genuine (W-separated) neighbour pair to work with.)
-        self._calibrate_pooled(Z, gidx)
-        # ---- 4) score every window against the collection --------------- #
         try:
+            # ---- 2) ingest ALL window rows into ONE vector DB ----------- #
+            self.ingest_series(Z, gidx)
+            # ---- 3) calibrate (k + radius + baselines) via the vector DB  #
+            # (n < 2W already raised above, so calibration always has at least
+            # one genuine (W-separated) neighbour pair to work with.)
+            self._calibrate_pooled(Z, gidx)
+            # ---- 4) score every window against the collection ----------- #
             win_score = self._score_all_windows(Z, gidx)
         finally:
-            self.close()  # release the DB regardless of scoring outcome
+            self._close_db()  # release the DB regardless of scoring outcome
         # ---- 5) optional debug row -------------------------------------- #
         if self.debug_csv:
             s = getattr(self, '_last_s_in_r', None)
@@ -704,7 +842,8 @@ class RAFA(BaseDetector):
         gidx = np.asarray(gidx)
         self._db_dir = tempfile.mkdtemp(prefix="rafa_")
         self._run_id = os.path.basename(self._db_dir)
-        self._db = VectorDB(path=self._db_dir)
+        embedding_fn = self._embed if self.embeddings else None
+        self._db = VectorDB(path=self._db_dir, embedding_fn=embedding_fn)
         # Chroma rejects names with trailing non-alphanumerics (mkdtemp
         # produces e.g. "rafa_bho89x1_"); strip trailing underscores.
         self._db.set_collection(name=self._run_id.rstrip("_"))
@@ -785,8 +924,12 @@ class RAFA(BaseDetector):
             raise RuntimeError("fit() must be called before decision_function().")
         return self.decision_scores_
 
-    def close(self):
-        """Release the Chroma client and remove the temp DB directory."""
+    def _close_db(self):
+        """Release the Chroma client and remove the temp DB directory.
+
+        Called after every chunk (fit_chunk) — must NOT release the FT
+        embedding backend, which is shared across chunks of one fit.
+        """
         if self._db is not None:
             try:
                 self._db.close()
@@ -799,4 +942,9 @@ class RAFA(BaseDetector):
                 shutil.rmtree(self._db_dir, ignore_errors=True)
             finally:
                 self._db_dir = None
+
+    def close(self):
+        """Release the Chroma client, the FT backend and the temp DB directory."""
+        self._close_db()
+        self._ft = None
 

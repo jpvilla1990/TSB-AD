@@ -61,9 +61,9 @@ class VectorDB:
 
     # ------------------------------------------------------------------ #
     def close(self):
-        """Release the Chroma client and drop the sqlite handle."""
+        """Release the Chroma client and stop its system."""
         try:
-            self._client.clear_system_cache()
+            self._client.close()
         except Exception:
             pass
         self._collection = None
@@ -99,7 +99,7 @@ class VectorDB:
 
     # ------------------------------------------------------------------ #
     def ingest(self, Z: np.ndarray, ids: list[str] | None = None,
-               batch_size: int = 2000):
+               batch_size: int | None = None):
         """Add raw windows to the collection.
 
         Parameters
@@ -111,8 +111,10 @@ class VectorDB:
             omitted; callers should pass globally unique IDs (e.g. the
             window's global start position) when the collection can hold
             more than one chunk.
-        batch_size : int
-            Rows per Chroma ``add`` call.
+        batch_size : int, optional
+            Rows per Chroma ``add`` call. Defaults to a dimension-aware
+            value (~2M elements per batch, capped at 2000 rows) so
+            high-dimensional windows cannot create huge transient batches.
 
         Notes
         -----
@@ -124,26 +126,40 @@ class VectorDB:
         jitter is to give stability to the Chroma HNSW index: exact
         duplicates and repetitive patterns can make searches fail, and the
         noise breaks those ties without measurably affecting kNN results.
+
+        Embeddings are passed to Chroma as numpy arrays (not ``.tolist()``)
+        so a batch never materializes as Python float objects (~32 bytes
+        per element); this keeps peak memory proportional to the numpy
+        array itself and avoids allocator high-water-mark growth.
         """
-        Z = np.atleast_2d(np.ascontiguousarray(Z, dtype=np.float32))
-        Z = self._embed(Z)
-        rng = np.random.default_rng(0)
-        Z = Z + rng.normal(0.0, 1e-5, size=Z.shape).astype(np.float32)
+        Z = np.atleast_2d(np.asarray(Z))
         M = Z.shape[0]
         if ids is None:
             ids = [str(i) for i in range(M)]
         elif len(ids) != M:
             raise ValueError(f"ids length {len(ids)} != number of rows {M}")
+        if batch_size is None:
+            if M:
+                sample = np.ascontiguousarray(Z[:1], dtype=np.float32)
+                dim = self._embed(sample).shape[1]
+            else:
+                dim = Z.shape[1]
+            batch_size = max(1, min(2000, 2_000_000 // max(1, dim)))
+        rng = np.random.default_rng(0)
         for s in range(0, M, batch_size):
             e = min(s + batch_size, M)
+            batch = np.ascontiguousarray(Z[s:e], dtype=np.float32)
+            batch = self._embed(batch)
+            batch = batch + rng.normal(
+                0.0, 1e-5, size=batch.shape).astype(np.float32)
             self._collection.add(
                 ids=ids[s:e],
-                embeddings=Z[s:e].tolist(),
+                embeddings=batch,
             )
 
     # ------------------------------------------------------------------ #
     def query_batch(self, Z: np.ndarray, k_fetch: int,
-                    batch_size: int = 512,
+                    batch_size: int | None = None,
                     max_retries: int = 5,
                     retry_sleep: float = 0.05):
         """Return neighbour int64 IDs and squared-L2 distances.
@@ -155,17 +171,31 @@ class VectorDB:
             when an ``embedding_fn`` is configured).
         k_fetch : int
             Number of neighbours to retrieve.
-        batch_size : int
-            Rows per Chroma query call.
+        batch_size : int, optional
+            Rows per Chroma query call. Defaults to a dimension-aware
+            value (~2M elements per batch, capped at 512 rows).
 
         Returns
         -------
         ids   : (M, k_fetch) int64 array  (−1 = missing)
         dists : (M, k_fetch) float array  (squared L2; NaN = missing)
+
+        Notes
+        -----
+        Query embeddings are passed as float32 numpy arrays (not
+        ``.tolist()``); Chroma converts to float32 for HNSW either way, so
+        results are identical while peak memory stays proportional to the
+        numpy batch instead of Python float objects.
         """
-        Z = np.atleast_2d(np.ascontiguousarray(Z, dtype=np.float64))
-        Z = np.ascontiguousarray(self._embed(Z), dtype=np.float64)
+        Z = np.atleast_2d(np.asarray(Z))
         M = Z.shape[0]
+        if batch_size is None:
+            if M:
+                sample = np.ascontiguousarray(Z[:1], dtype=np.float64)
+                dim = self._embed(sample).shape[1]
+            else:
+                dim = Z.shape[1]
+            batch_size = max(1, min(512, 2_000_000 // max(1, dim)))
         count = int(self._collection.count())
         if count == 0:
             # Chroma raises on querying an empty collection; return the
@@ -179,6 +209,8 @@ class VectorDB:
 
         for s in range(0, M, batch_size):
             e = min(s + batch_size, M)
+            batch = np.ascontiguousarray(Z[s:e], dtype=np.float64)
+            batch = self._embed(batch)
             # Chroma builds/refreshes its HNSW index in the background; a query
             # racing the build can raise RuntimeError (e.g. on fragmented
             # graphs). Retry the same Chroma query with backoff; if it still
@@ -189,8 +221,9 @@ class VectorDB:
                 try:
                     result = self._collection.query(
                         n_results=k_fetch,
-                        query_embeddings=Z[s:e].tolist(),
-                        include=["distances", "embeddings"],
+                        query_embeddings=np.ascontiguousarray(
+                            batch, dtype=np.float32),
+                        include=["distances"],
                     )
                     break
                 except RuntimeError as exc:
