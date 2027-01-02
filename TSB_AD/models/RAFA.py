@@ -208,8 +208,8 @@ class RAFA(BaseDetector):
         self._low_weight_count = None
         self._low_weight_median = None
         self._low_weight_upper = None
-        # Optional debug dump: if set to a path, append one row per scored
-        # series (n_samples, n_windows, k_inference) to that CSV.
+        # Optional debug dump: if set to a path, append one row per
+        # vector-scored series (n_samples, n_windows, k_inference) to that CSV.
         self.debug_csv = debug_csv
         self.debug_label = ''
         self._last_k_fetch = None
@@ -250,6 +250,12 @@ class RAFA(BaseDetector):
         self._calib_med = None
         self._median_s_in_r = None
         self._k_calibrated = None
+
+    @property
+    def _uses_vector_scores(self):
+        """Whether any score component requires the VectorDB path."""
+        return bool(self.use_density or self.use_distance_in_radius or
+                    self.use_knn_dist)
 
     def _adjust_window_size(self, n):
         """Reduce W to target non-overlapping windows, without changing step.
@@ -675,45 +681,49 @@ class RAFA(BaseDetector):
 
     # ------------------------------------------------------------------ #
     def _score_all_windows(self, Z, gidx):
-        """Combine the calibrated model and the vector DB into a per-window
-        score (higher = more anomalous) for the whole window set.
+        """Combine the enabled vector and auxiliary PCA score components.
 
         Parameters
         ----------
         Z : array, shape (M, W) or (M, d*W)
-            Raw windows to score (the very rows ingested at fit time).
+            Raw windows to score.
         gidx : array-like of int
             GLOBAL window start positions of the rows of Z (the ingestion
-            IDs; used for same-series overlap filtering).
+            IDs; used for same-series overlap filtering by vector scores).
 
         Returns
         -------
         win_score : array, shape (M,)
         """
-        if self._db is None or self._radius is None:
-            raise RuntimeError("fit() must be called before scoring.")
-        s_in_r, med_dist, mean_dist_all = self._score_windows(Z, self._radius, gidx)
-        self._last_s_in_r = s_in_r
-        self._last_med_dist = med_dist
-        self._last_mean_dist_all = mean_dist_all
-        avg = self._median_s_in_r
-        if avg < 1e-12:
-            dens_score = np.ones_like(s_in_r)
-        else:
-            dens_score = np.maximum(1.0 - s_in_r / avg, 0.0)
-        dens_score = np.where(np.isfinite(dens_score), dens_score, 1.0)
-        # In-radius distance score (use_distance_in_radius): relative
-        # median-distance inflation, clipped to [0, 1].
-        dist_score = np.clip(med_dist / self._calib_med - 1.0, 0.0, 1.0)
-        dist_score = np.where(np.isfinite(dist_score), dist_score, 1.0)
-        # kNN-distance score (use_knn_dist): relative inflation of the MEAN
-        # distance to the nearest-knn_k genuine neighbours (no radius
-        # restriction) vs. the calibration median in-radius distance.
-        knn_dist_score = np.clip(mean_dist_all / self._calib_med - 1.0, 0.0, 1.0)
-        knn_dist_score = np.where(np.isfinite(knn_dist_score), knn_dist_score, 1.0)
-        parts = [p for p, on in ((dens_score, self.use_density),
-                                 (dist_score, self.use_distance_in_radius),
-                                 (knn_dist_score, self.use_knn_dist)) if on]
+        parts = []
+        if self._uses_vector_scores:
+            if self._db is None or self._radius is None:
+                raise RuntimeError("fit() must be called before scoring.")
+            s_in_r, med_dist, mean_dist_all = self._score_windows(
+                Z, self._radius, gidx)
+            self._last_s_in_r = s_in_r
+            self._last_med_dist = med_dist
+            self._last_mean_dist_all = mean_dist_all
+            avg = self._median_s_in_r
+            if avg < 1e-12:
+                dens_score = np.ones_like(s_in_r)
+            else:
+                dens_score = np.maximum(1.0 - s_in_r / avg, 0.0)
+            dens_score = np.where(np.isfinite(dens_score), dens_score, 1.0)
+            # In-radius distance score (use_distance_in_radius): relative
+            # median-distance inflation, clipped to [0, 1].
+            dist_score = np.clip(med_dist / self._calib_med - 1.0, 0.0, 1.0)
+            dist_score = np.where(np.isfinite(dist_score), dist_score, 1.0)
+            # kNN-distance score (use_knn_dist): relative inflation of the MEAN
+            # distance to the nearest-knn_k genuine neighbours (no radius
+            # restriction) vs. the calibration median in-radius distance.
+            knn_dist_score = np.clip(
+                mean_dist_all / self._calib_med - 1.0, 0.0, 1.0)
+            knn_dist_score = np.where(
+                np.isfinite(knn_dist_score), knn_dist_score, 1.0)
+            parts = [p for p, on in ((dens_score, self.use_density),
+                                     (dist_score, self.use_distance_in_radius),
+                                     (knn_dist_score, self.use_knn_dist)) if on]
         if self.low_weight_pca:
             parts.append(self._low_weight_score(Z))
         return np.mean(parts, axis=0)
@@ -774,13 +784,12 @@ class RAFA(BaseDetector):
         return self
 
     def fit_chunk(self, X):
-        """Build the self-reference index, calibrate, and score one chunk.
+        """Fit and score one chunk with the enabled components.
 
-        Flow: window the chunk -> optional embeddings + PCA calibration ->
-        ingest all transformed windows into ONE Chroma DB -> calibrate k,
-        radius and baselines BY QUERYING THAT DB (<= 1000
-        sampled rows, same genuine-neighbour filter as inference) -> score
-        every window against the collection with the calibrated k.
+        Flow: window the chunk -> optional auxiliary PCA fit -> when any
+        vector score is enabled, ingest raw windows into ONE Chroma DB and
+        calibrate k, radius and baselines by querying that DB -> score the
+        enabled components. Low-weight-only scoring skips the VectorDB entirely.
 
         Parameters
         ----------
@@ -796,10 +805,10 @@ class RAFA(BaseDetector):
         X = np.asarray(X, dtype=np.float64)
         n = X.shape[0]
         self._adjust_window_size(n)
-        # FAIL FAST: calibration needs >= 2 genuinely (W-separated) windows,
-        # i.e. starts 0 and W must both fit => n >= 2W. Series shorter than
-        # that cannot be scored — tell the caller up front.
-        if n < 2 * self.slidingWindow:
+        # Vector-score calibration needs >= 2 genuinely (W-separated) windows,
+        # i.e. starts 0 and W must both fit => n >= 2W. Auxiliary PCA-only
+        # scoring does not need genuine neighbours and skips this requirement.
+        if self._uses_vector_scores and n < 2 * self.slidingWindow:
             raise ValueError(
                 f"series length {n} is too short for RAFA window "
                 f"{self.slidingWindow}: at least {2 * self.slidingWindow} "
@@ -810,20 +819,19 @@ class RAFA(BaseDetector):
         gidx = np.asarray(idx)  # window start positions within this chunk
         try:
             if self.low_weight_pca:
-                # Fit the auxiliary PCA but keep raw Z for ingestion.
+                # Fit the auxiliary PCA without changing Z.
                 self.pca_calibration(Z)
-            # ---- 2) ingest ALL window rows into ONE vector DB ----------- #
-            self.ingest_series(Z, gidx)
-            # ---- 3) calibrate (k + radius + baselines) via the vector DB  #
-            # (n < 2W already raised above, so calibration always has at least
-            # one genuine (W-separated) neighbour pair to work with.)
-            self._calibrate_pooled(Z, gidx)
-            # ---- 4) score every window against the collection ----------- #
+            if self._uses_vector_scores:
+                # ---- 2) ingest ALL raw rows into ONE vector DB ---------- #
+                self.ingest_series(Z, gidx)
+                # ---- 3) calibrate k + radius + baselines via that DB ----- #
+                self._calibrate_pooled(Z, gidx)
+            # ---- 4) score the enabled vector and/or auxiliary components - #
             win_score = self._score_all_windows(Z, gidx)
         finally:
             self._close_db()  # release the DB regardless of scoring outcome
-        # ---- 5) optional debug row -------------------------------------- #
-        if self.debug_csv:
+        # ---- 5) optional vector-score debug row -------------------------- #
+        if self.debug_csv and self._uses_vector_scores:
             s = getattr(self, '_last_s_in_r', None)
             fin = np.isfinite(s) if s is not None else None
             d_all = np.asarray(getattr(self, '_last_d_all', None),

@@ -394,39 +394,61 @@ def test_low_weight_score_uses_lowest_components():
         d.close()
 
 
-def test_low_weight_only_ingests_raw_windows():
+def test_low_weight_with_density_ingests_raw_windows():
     d = RAFA(slidingWindow=2, step=1, low_weight_pca=True,
-             pca_ratio=0.5, use_density=False,
+             pca_ratio=0.5, use_density=True,
              use_distance_in_radius=False, use_knn_dist=False)
     d.min_number_windows = 1
     captured = {}
+    calibrated = []
     try:
         d.ingest_series = lambda Z, gidx: captured.update(
             Z=Z.copy(), gidx=gidx.copy())
-        d._calibrate_pooled = lambda Z, gidx: None
+        d._calibrate_pooled = lambda Z, gidx: calibrated.append(True)
         d._score_all_windows = lambda Z, gidx: np.zeros(len(gidx))
         X = np.arange(8, dtype=float)
         timeline = d.fit_chunk(X)
         expected, _ = d._make_windows(X)
         assert np.allclose(captured["Z"], expected)
+        assert calibrated == [True]
         assert timeline.shape == X.shape
     finally:
         d.close()
 
 
-def test_low_weight_only_skips_existing_score_fallback():
+def test_low_weight_only_skips_vector_db():
+    d = RAFA(slidingWindow=4, step=1, low_weight_pca=True,
+             pca_ratio=0.5, use_density=False,
+             use_distance_in_radius=False, use_knn_dist=False)
+    d.min_number_windows = 1
+
+    def fail_vector_path(*args, **kwargs):
+        raise AssertionError("low-weight-only scoring used the VectorDB path")
+
+    try:
+        d.ingest_series = fail_vector_path
+        d._calibrate_pooled = fail_vector_path
+        d._score_windows = fail_vector_path
+        # n < 2W is valid here because no genuine-neighbour calibration runs.
+        X = np.random.default_rng(12).normal(0, 1, 6)
+        X[-1] += 5.0
+        timeline = d.fit_chunk(X)
+        assert timeline.shape == X.shape
+        assert np.isfinite(timeline).all()
+        assert timeline.min() >= -1e-12 and timeline.max() <= 1.0 + 1e-12
+        assert d._db is None
+        assert d._radius is None
+        assert d._low_weight_median is not None
+    finally:
+        d.close()
+
+
+def test_low_weight_only_needs_no_vector_state():
     d = RAFA(slidingWindow=100, low_weight_pca=True,
              use_density=False, use_distance_in_radius=False,
              use_knn_dist=False)
     try:
-        assert not d.use_density
-        d._db = object()
-        d._radius = 1.0
-        d._calib_med = 2.0
-        d._median_s_in_r = 4.0
-        d._score_windows = lambda Z, radius, gidx: (
-            np.array([2.0, 4.0]), np.array([2.0, 4.0]),
-            np.array([2.0, 4.0]))
+        assert not d._uses_vector_scores
         d._low_weight_score = lambda Z: np.array([0.25, 0.75])
         Z = np.zeros((2, 100))
         gidx = np.array([0, 100])
