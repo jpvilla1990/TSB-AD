@@ -63,7 +63,6 @@ import shutil
 import tempfile
 
 import numpy as np
-from sklearn.decomposition import PCA
 
 from .base import BaseDetector
 from .FT import FT
@@ -138,31 +137,12 @@ class RAFA(BaseDetector):
         Enable foundation-model embeddings (default False). When True, every
         window is embedded with the foundation model before ingest, and
         queries are embedded identically at retrieval, so all vector-DB
-        distances are measured in the embedding space. With
-        ``low_weight_pca``, RAFA also embeds windows before fitting the
-        auxiliary PCA. The whole implementation lives in
-        :mod:`TSB_AD.models.FT`.
+        distances are measured in the embedding space. The whole
+        implementation lives in :mod:`TSB_AD.models.FT`.
     embedding_model : str
         Foundation model name, passed straight to ``FT`` (see
         :mod:`TSB_AD.models.FT`); valid names are ``FT.VALID_MODELS``
         (currently ``"anlu"``).
-    low_weight_pca : bool
-        Fit full PCA and add an auxiliary score from the lowest-variance
-        components without remapping VectorDB ingestion or queries (default
-        False). The existing density and distance scores keep their input
-        representation.
-    low_weight_quantile : float
-        Upper magnitude quantile for the low-component score, in ``(0.5, 1]``
-        (default 0.95). The median and this quantile are measured on the first
-        scored window set. Scores are zero at or below that median and one at
-        or above this upper threshold.
-    pca_ratio : float
-        Portion of the feature width used for the low-weight PCA score, in
-        ``(0, 1]`` (default 0.1). With embeddings, the width is the
-        post-embedding output width; without embeddings, it is
-        ``slidingWindow``. RAFA fits all components and uses the
-        lowest-variance ratio for its auxiliary score. The actual count is
-        capped at the number of windows and features.
     """
 
     # Global sizing target, intentionally not a constructor parameter.
@@ -177,9 +157,7 @@ class RAFA(BaseDetector):
                  use_knn_dist=False, knn_k=50,
                  chunk_size=None, debug_csv=None,
                  global_normalize=True,
-                 embeddings=False, embedding_model="anlu",
-                 pca_ratio=0.1, low_weight_pca=False,
-                 low_weight_quantile=0.95):
+                 embeddings=False, embedding_model="anlu"):
         super().__init__(contamination=contamination)
         # Default ON: z-score the WHOLE series (global mean/std per feature)
         # before windowing, so every window — at ingest AND scoring time —
@@ -188,28 +166,16 @@ class RAFA(BaseDetector):
         self.global_normalize = bool(global_normalize)
         # ---- embedding mode (default OFF; opt-in via embeddings=True) ---- #
         # When on, windows are embedded with a foundation model BEFORE ingest
-        # and queries are embedded the same way at retrieval. VectorDB applies
-        # the embedding function for its vector space; low_weight_pca also
-        # applies it before fitting the auxiliary PCA. RAFA only holds the
-        # on/off flag and the model name; the whole implementation lives in FT
+        # and queries are embedded the same way at retrieval (VectorDB applies
+        # the embedding function at BOTH times), so all Chroma distances are
+        # measured in the embedding space. RAFA only holds the on/off flag and
+        # the model name; the whole implementation lives in FT
         # (TSB_AD/models/FT.py) — see _embed() below.
         self.embeddings = bool(embeddings)
         self.embedding_model = str(embedding_model)
         self._ft = None
-        self.low_weight_pca = bool(low_weight_pca)
-        self.pca_ratio = float(pca_ratio)
-        if not 0.0 < self.pca_ratio <= 1.0:
-            raise ValueError("pca_ratio must be in the interval (0, 1]")
-        self.low_weight_quantile = float(low_weight_quantile)
-        if not 0.5 < self.low_weight_quantile <= 1.0:
-            raise ValueError("low_weight_quantile must be in the interval (0.5, 1]")
-        self._pca = None
-        self._pca_transform = None
-        self._low_weight_count = None
-        self._low_weight_median = None
-        self._low_weight_upper = None
-        # Optional debug dump: if set to a path, append one row per
-        # vector-scored series (n_samples, n_windows, k_inference) to that CSV.
+        # Optional debug dump: if set to a path, append one row per scored
+        # series (n_samples, n_windows, k_inference) to that CSV.
         self.debug_csv = debug_csv
         self.debug_label = ''
         self._last_k_fetch = None
@@ -220,7 +186,6 @@ class RAFA(BaseDetector):
         #   use_density            -> ReLU(1 - count_in_radius / median_count_in_radius)
         #   use_distance_in_radius -> clip(median_dist_in_radius / calib_median_dist - 1, 0, 1)
         #   use_knn_dist           -> clip(mean_dist_to_nearest_knn_k / calib_median_dist - 1, 0, 1)
-        #   low_weight_pca         -> low-component magnitude above its measured median
         # (if all are off we fall back to density so a run never degrades)
         self.use_density = bool(use_density)
         self.use_distance_in_radius = bool(use_distance_in_radius)
@@ -228,8 +193,7 @@ class RAFA(BaseDetector):
         # Number of nearest genuine neighbours averaged into the
         # kNN-all-distance score (use_knn_dist).
         self.knn_k = max(1, int(knn_k))
-        if not (self.use_density or self.use_distance_in_radius or
-                self.use_knn_dist or self.low_weight_pca):
+        if not (self.use_density or self.use_distance_in_radius or self.use_knn_dist):
             self.use_density = True
         self.slidingWindow = int(slidingWindow)
         self._requested_slidingWindow = self.slidingWindow
@@ -250,12 +214,6 @@ class RAFA(BaseDetector):
         self._calib_med = None
         self._median_s_in_r = None
         self._k_calibrated = None
-
-    @property
-    def _uses_vector_scores(self):
-        """Whether any score component requires the VectorDB path."""
-        return bool(self.use_density or self.use_distance_in_radius or
-                    self.use_knn_dist)
 
     def _adjust_window_size(self, n):
         """Reduce W to target non-overlapping windows, without changing step.
@@ -329,84 +287,10 @@ class RAFA(BaseDetector):
         The ONE embedding function in RAFA: the implementation is just
         ``model.embed`` and lives in FT (TSB_AD/models/FT.py), which
         dispatches on the chosen ``embedding_model``. VectorDB applies this
-        at ingest and query time for its vector space; low_weight_pca also
-        applies it before the auxiliary PCA transform.
+        at BOTH ingest and query time, so stored vectors and queries live in
+        the same embedding space.
         """
         return self._ft.embed(Z)
-
-    # ------------------------------------------------------------------ #
-    def pca_calibration(self, Z):
-        """Fit full PCA and select low components for inference-time scoring.
-
-        When embeddings are enabled, PCA is fitted on the embedded windows.
-        Calibration only fits PCA; it does not transform windows. The returned
-        callable transforms windows later for the auxiliary score, while
-        VectorDB ingestion and queries remain in their unremapped space.
-        """
-        self._pca = None
-        self._pca_transform = None
-        self._low_weight_count = None
-        self._low_weight_median = None
-        self._low_weight_upper = None
-        Z = np.atleast_2d(np.asarray(Z))
-        if Z.shape[0] == 0 or Z.shape[1] == 0:
-            raise ValueError("PCA calibration requires a non-empty 2D window matrix")
-        if not np.isfinite(Z).all():
-            raise ValueError("PCA calibration requires finite window values")
-        if self.embeddings:
-            Z = self._embed(Z)
-        ratio_basis = Z.shape[1] if self.embeddings else self.slidingWindow
-        ratio_components = max(1, int(ratio_basis * self.pca_ratio))
-        n_components = min(Z.shape[0], Z.shape[1])
-        pca = PCA(n_components=n_components, random_state=0)
-        pca.fit(Z)
-        if not np.isfinite(pca.components_).all():
-            raise RuntimeError("PCA produced non-finite components")
-        self._low_weight_count = min(ratio_components, n_components)
-
-        embed = self._embed if self.embeddings else None
-
-        def transform(new_Z):
-            new_Z = np.atleast_2d(np.asarray(new_Z))
-            if embed is not None:
-                new_Z = embed(new_Z)
-            return pca.transform(new_Z)
-
-        self._pca = pca
-        self._pca_transform = transform
-        return transform
-
-    @staticmethod
-    def _low_component_magnitude(coefficients, count):
-        """Return per-window RMS magnitude over the lowest components."""
-        coefficients = np.atleast_2d(np.asarray(coefficients))
-        low = coefficients[:, -count:]
-        magnitudes = np.sqrt(np.mean(np.square(low), axis=1))
-        if not np.isfinite(magnitudes).all():
-            raise RuntimeError("PCA component magnitudes must be finite")
-        return magnitudes
-
-    def _low_weight_score(self, Z):
-        """Transform windows and score their low-component magnitudes.
-
-        The median and upper quantile are measured on the first scored window
-        set, then reused for subsequent inference calls.
-        """
-        if not self.low_weight_pca:
-            raise RuntimeError("low_weight_pca is not enabled")
-        if self._pca_transform is None or self._low_weight_count is None:
-            raise RuntimeError("pca_calibration must run before low_weight_pca scoring")
-        coefficients = self._pca_transform(Z)
-        magnitudes = self._low_component_magnitude(
-            coefficients, self._low_weight_count)
-        if self._low_weight_median is None or self._low_weight_upper is None:
-            self._low_weight_median = float(np.median(magnitudes))
-            self._low_weight_upper = float(
-                np.quantile(magnitudes, self.low_weight_quantile))
-        denominator = max(
-            self._low_weight_upper - self._low_weight_median, 1e-12)
-        return np.clip(
-            (magnitudes - self._low_weight_median) / denominator, 0.0, 1.0)
 
     # ------------------------------------------------------------------ #
     def _k_for(self, M):
@@ -681,51 +565,45 @@ class RAFA(BaseDetector):
 
     # ------------------------------------------------------------------ #
     def _score_all_windows(self, Z, gidx):
-        """Combine the enabled vector and auxiliary PCA score components.
+        """Combine the calibrated model and the vector DB into a per-window
+        score (higher = more anomalous) for the whole window set.
 
         Parameters
         ----------
         Z : array, shape (M, W) or (M, d*W)
-            Raw windows to score.
+            Raw windows to score (the very rows ingested at fit time).
         gidx : array-like of int
             GLOBAL window start positions of the rows of Z (the ingestion
-            IDs; used for same-series overlap filtering by vector scores).
+            IDs; used for same-series overlap filtering).
 
         Returns
         -------
         win_score : array, shape (M,)
         """
-        parts = []
-        if self._uses_vector_scores:
-            if self._db is None or self._radius is None:
-                raise RuntimeError("fit() must be called before scoring.")
-            s_in_r, med_dist, mean_dist_all = self._score_windows(
-                Z, self._radius, gidx)
-            self._last_s_in_r = s_in_r
-            self._last_med_dist = med_dist
-            self._last_mean_dist_all = mean_dist_all
-            avg = self._median_s_in_r
-            if avg < 1e-12:
-                dens_score = np.ones_like(s_in_r)
-            else:
-                dens_score = np.maximum(1.0 - s_in_r / avg, 0.0)
-            dens_score = np.where(np.isfinite(dens_score), dens_score, 1.0)
-            # In-radius distance score (use_distance_in_radius): relative
-            # median-distance inflation, clipped to [0, 1].
-            dist_score = np.clip(med_dist / self._calib_med - 1.0, 0.0, 1.0)
-            dist_score = np.where(np.isfinite(dist_score), dist_score, 1.0)
-            # kNN-distance score (use_knn_dist): relative inflation of the MEAN
-            # distance to the nearest-knn_k genuine neighbours (no radius
-            # restriction) vs. the calibration median in-radius distance.
-            knn_dist_score = np.clip(
-                mean_dist_all / self._calib_med - 1.0, 0.0, 1.0)
-            knn_dist_score = np.where(
-                np.isfinite(knn_dist_score), knn_dist_score, 1.0)
-            parts = [p for p, on in ((dens_score, self.use_density),
-                                     (dist_score, self.use_distance_in_radius),
-                                     (knn_dist_score, self.use_knn_dist)) if on]
-        if self.low_weight_pca:
-            parts.append(self._low_weight_score(Z))
+        if self._db is None or self._radius is None:
+            raise RuntimeError("fit() must be called before scoring.")
+        s_in_r, med_dist, mean_dist_all = self._score_windows(Z, self._radius, gidx)
+        self._last_s_in_r = s_in_r
+        self._last_med_dist = med_dist
+        self._last_mean_dist_all = mean_dist_all
+        avg = self._median_s_in_r
+        if avg < 1e-12:
+            dens_score = np.ones_like(s_in_r)
+        else:
+            dens_score = np.maximum(1.0 - s_in_r / avg, 0.0)
+        dens_score = np.where(np.isfinite(dens_score), dens_score, 1.0)
+        # In-radius distance score (use_distance_in_radius): relative
+        # median-distance inflation, clipped to [0, 1].
+        dist_score = np.clip(med_dist / self._calib_med - 1.0, 0.0, 1.0)
+        dist_score = np.where(np.isfinite(dist_score), dist_score, 1.0)
+        # kNN-distance score (use_knn_dist): relative inflation of the MEAN
+        # distance to the nearest-knn_k genuine neighbours (no radius
+        # restriction) vs. the calibration median in-radius distance.
+        knn_dist_score = np.clip(mean_dist_all / self._calib_med - 1.0, 0.0, 1.0)
+        knn_dist_score = np.where(np.isfinite(knn_dist_score), knn_dist_score, 1.0)
+        parts = [p for p, on in ((dens_score, self.use_density),
+                                 (dist_score, self.use_distance_in_radius),
+                                 (knn_dist_score, self.use_knn_dist)) if on]
         return np.mean(parts, axis=0)
 
     @staticmethod
@@ -784,12 +662,12 @@ class RAFA(BaseDetector):
         return self
 
     def fit_chunk(self, X):
-        """Fit and score one chunk with the enabled components.
+        """Build the self-reference index, calibrate, and score one chunk.
 
-        Flow: window the chunk -> optional auxiliary PCA fit -> when any
-        vector score is enabled, ingest raw windows into ONE Chroma DB and
-        calibrate k, radius and baselines by querying that DB -> score the
-        enabled components. Low-weight-only scoring skips the VectorDB entirely.
+        Flow: window the chunk -> ingest all windows into ONE Chroma DB ->
+        calibrate k, radius and baselines BY QUERYING THAT DB (<= 1000
+        sampled rows, same genuine-neighbour filter as inference) -> score
+        every window against the collection with the calibrated k.
 
         Parameters
         ----------
@@ -805,10 +683,10 @@ class RAFA(BaseDetector):
         X = np.asarray(X, dtype=np.float64)
         n = X.shape[0]
         self._adjust_window_size(n)
-        # Vector-score calibration needs >= 2 genuinely (W-separated) windows,
-        # i.e. starts 0 and W must both fit => n >= 2W. Auxiliary PCA-only
-        # scoring does not need genuine neighbours and skips this requirement.
-        if self._uses_vector_scores and n < 2 * self.slidingWindow:
+        # FAIL FAST: calibration needs >= 2 genuinely (W-separated) windows,
+        # i.e. starts 0 and W must both fit => n >= 2W. Series shorter than
+        # that cannot be scored — tell the caller up front.
+        if n < 2 * self.slidingWindow:
             raise ValueError(
                 f"series length {n} is too short for RAFA window "
                 f"{self.slidingWindow}: at least {2 * self.slidingWindow} "
@@ -818,20 +696,18 @@ class RAFA(BaseDetector):
         Z, idx = self._make_windows(X)
         gidx = np.asarray(idx)  # window start positions within this chunk
         try:
-            if self.low_weight_pca:
-                # Fit the auxiliary PCA without changing Z.
-                self.pca_calibration(Z)
-            if self._uses_vector_scores:
-                # ---- 2) ingest ALL raw rows into ONE vector DB ---------- #
-                self.ingest_series(Z, gidx)
-                # ---- 3) calibrate k + radius + baselines via that DB ----- #
-                self._calibrate_pooled(Z, gidx)
-            # ---- 4) score the enabled vector and/or auxiliary components - #
+            # ---- 2) ingest ALL window rows into ONE vector DB ----------- #
+            self.ingest_series(Z, gidx)
+            # ---- 3) calibrate (k + radius + baselines) via the vector DB  #
+            # (n < 2W already raised above, so calibration always has at least
+            # one genuine (W-separated) neighbour pair to work with.)
+            self._calibrate_pooled(Z, gidx)
+            # ---- 4) score every window against the collection ----------- #
             win_score = self._score_all_windows(Z, gidx)
         finally:
             self._close_db()  # release the DB regardless of scoring outcome
-        # ---- 5) optional vector-score debug row -------------------------- #
-        if self.debug_csv and self._uses_vector_scores:
+        # ---- 5) optional debug row -------------------------------------- #
+        if self.debug_csv:
             s = getattr(self, '_last_s_in_r', None)
             fin = np.isfinite(s) if s is not None else None
             d_all = np.asarray(getattr(self, '_last_d_all', None),
@@ -892,8 +768,7 @@ class RAFA(BaseDetector):
         Parameters
         ----------
         Z : array-like, shape (M, dim)
-            Raw windows to ingest. VectorDB applies embeddings itself when
-            enabled; the auxiliary PCA never remaps these rows.
+            Raw windows to ingest.
         gidx : array-like of int, shape (M,)
             GLOBAL window start positions used as the ingestion IDs.
         """
@@ -1005,9 +880,4 @@ class RAFA(BaseDetector):
         """Release the Chroma client, the FT backend and the temp DB directory."""
         self._close_db()
         self._ft = None
-        self._pca = None
-        self._pca_transform = None
-        self._low_weight_count = None
-        self._low_weight_median = None
-        self._low_weight_upper = None
 
