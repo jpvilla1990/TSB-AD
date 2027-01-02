@@ -143,6 +143,11 @@ class RAFA(BaseDetector):
         Foundation model name, passed straight to ``FT`` (see
         :mod:`TSB_AD.models.FT`); valid names are ``FT.VALID_MODELS``
         (currently ``"anlu"``).
+    embedding_pool : str
+        Per-window hidden-state pooling passed to ``FT``: ``"mean"``
+        (default) averages token and channel axes; ``"flatten"`` preserves
+        all hidden values (``T * width`` per channel for ``local`` and
+        ``anomaly``).
     """
 
     # Global sizing target, intentionally not a constructor parameter.
@@ -157,7 +162,8 @@ class RAFA(BaseDetector):
                  use_knn_dist=False, knn_k=50,
                  chunk_size=None, debug_csv=None,
                  global_normalize=True,
-                 embeddings=False, embedding_model="anlu"):
+                 embeddings=False, embedding_model="anlu",
+                 embedding_pool="mean"):
         super().__init__(contamination=contamination)
         # Default ON: z-score the WHOLE series (global mean/std per feature)
         # before windowing, so every window — at ingest AND scoring time —
@@ -169,10 +175,15 @@ class RAFA(BaseDetector):
         # and queries are embedded the same way at retrieval (VectorDB applies
         # the embedding function at BOTH times), so all Chroma distances are
         # measured in the embedding space. RAFA only holds the on/off flag and
-        # the model name; the whole implementation lives in FT
+        # model options; the whole implementation lives in FT
         # (TSB_AD/models/FT.py) — see _embed() below.
         self.embeddings = bool(embeddings)
         self.embedding_model = str(embedding_model)
+        self.embedding_pool = str(embedding_pool).lower()
+        if self.embedding_pool not in FT.VALID_POOLS:
+            raise ValueError(
+                f"embedding_pool={embedding_pool!r} is not supported; "
+                f"valid pools: {', '.join(FT.VALID_POOLS)}")
         self._ft = None
         # Optional debug dump: if set to a path, append one row per scored
         # series (n_samples, n_windows, k_inference) to that CSV.
@@ -650,7 +661,7 @@ class RAFA(BaseDetector):
         if self.embeddings:
             # FT owns everything model-specific (series/reference setup
             # included); RAFA only hands it the model name and the series.
-            self._ft = FT(self.embedding_model, X)
+            self._ft = FT(self.embedding_model, X, pool=self.embedding_pool)
         if self.chunk_size is None:
             self.decision_scores_ = self.fit_chunk(X)
         else:

@@ -14,7 +14,7 @@ What FT provides:
   use, verifies the release SHA256, and loads with ``strict=True`` into the
   rewrite below (parameter names preserved, so the published checkpoint fits).
 * :class:`FT` — the manager RAFA's ``embeddings`` mode instantiates. RAFA
-  only calls ``FT(model_name, X)`` and ``ft.embed(Z)``; FT owns everything
+  only calls ``FT(model_name, X, pool=...)`` and ``ft.embed(Z)``; FT owns everything
   else. The constructor takes the full series and each model initializes
   itself from it (``_init_<model_name>`` — for ``"anlu"``: reference prefix
   + full-series stats + cached reference memory, precomputed with the
@@ -22,10 +22,10 @@ What FT provides:
   dispatches on ``model_name`` to that model's implementation
   (``_embed_<model_name>``), running query windows through the query half of
   the forward with the cached memory and outputting the model's last hidden
-  layer (``query_local_embeddings``, ``(B, T, C, d_proj)``) pooled per
-  window — the layer the detection head itself reads, so it best fits
-  retrieval. Layers: ``local`` (256-d), ``anomaly`` (128-d pre-logit),
-  ``encoder`` (512-d).
+  layer (``query_local_embeddings``, ``(B, T, C, d_proj)``). Pooling is
+  configurable: ``mean`` averages each window (the default), while ``flatten``
+  preserves all hidden values instead of averaging them. Layers: ``local`` (256-d),
+  ``anomaly`` (128-d pre-logit), ``encoder`` (512-d).
 
 RAFA uses ``FT.embed`` as the VectorDB ``embedding_fn``; VectorDB applies it
 at BOTH ingest and query time, so stored vectors and queries live in the
@@ -814,14 +814,20 @@ class FT:
         representations, 512-d).
     load : bool
         If True (default), load the model immediately.
+    pool : str
+        Per-window pooling: ``"mean"`` (default) averages over the token
+        and channel axes; ``"flatten"`` preserves all hidden values. For
+        ``local``/``anomaly`` this produces ``T * width`` features per
+        channel; ``encoder`` flattens its patch-token representation.
     """
 
     VALID_MODELS = ("anlu",)
     VALID_LAYERS = ("local", "anomaly", "encoder")
+    VALID_POOLS = ("mean", "flatten")
 
     def __init__(self, model_name="anlu", X=None, device=None, batch_size=None,
                  checkpoint=None, cache_dir=None, reference_size=10000,
-                 layer="local", load=True):
+                 layer="local", load=True, pool="mean"):
         name = str(model_name).lower()
         if name not in self.VALID_MODELS:
             raise ValueError(
@@ -831,6 +837,11 @@ class FT:
             raise ValueError(
                 f"layer={layer!r} is not supported; valid layers: "
                 f"{', '.join(self.VALID_LAYERS)}")
+        pool = str(pool).lower()
+        if pool not in self.VALID_POOLS:
+            raise ValueError(
+                f"pool={pool!r} is not supported; valid pools: "
+                f"{', '.join(self.VALID_POOLS)}")
         self.model_name = name
         if device is None:
             device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -842,6 +853,7 @@ class FT:
         self.cache_dir = cache_dir
         self.reference_size = int(reference_size)
         self.layer = str(layer)
+        self.pool = pool
         self.model = None
         # Model-specific state (for "anlu": per-channel reference dicts with
         # keys ref, ref_mask, memory, mu, eta — see _init_anlu).
@@ -851,8 +863,8 @@ class FT:
         # Series setup is model-specific and happens HERE, not in the caller:
         # each model that needs the series implements ``_init_<model>(X)`` and
         # receives it at construction — the same dispatch pattern as
-        # :meth:`embed` -> ``_embed_<model>``. Callers (RAFA) only ever write
-        # ``FT(model_name, X)`` and know nothing about references.
+        # :meth:`embed` -> ``_embed_<model>``. Callers (RAFA) only pass the
+        # model name, series, and pooling; they know nothing about references.
         init_handler = getattr(self, f"_init_{self.model_name}", None)
         if X is not None:
             if init_handler is None:
@@ -942,17 +954,20 @@ class FT:
                 mask = torch.ones(zb.shape[:2], dtype=torch.bool, device=self.device)
                 local, hidden, _ = m.encode_query(zb, mask, channel["memory"])
                 if layer == "local":
-                    emb = local.mean(dim=(1, 2))                  # (b, d_proj=256)
+                    emb = local
                 elif layer == "anomaly":
-                    hid = local
+                    emb = local
                     for i in range(3):                            # Linear, GELU, Dropout(eval)
-                        hid = m.anomaly_head[i](hid)
-                    emb = hid.mean(dim=(1, 2))                    # (b, 128)
+                        emb = m.anomaly_head[i](emb)
                 elif layer == "encoder":
-                    emb = hidden.mean(dim=(1, 2))                 # (b, d_model=512)
+                    emb = hidden
                 else:
                     raise ValueError(
                         f"unknown layer {layer!r}; expected one of {self.VALID_LAYERS}")
+                if self.pool == "mean":
+                    emb = emb.mean(dim=(1, 2))
+                else:
+                    emb = emb.flatten(start_dim=1)
                 emb = emb.detach().cpu().numpy().astype(np.float32)
                 if out is None:
                     out = np.empty((M, emb.shape[1]), dtype=np.float32)
@@ -993,12 +1008,11 @@ class FT:
         """s38000 (``anlu``) implementation.
 
         Windows run through the query half of the model's forward with the
-        cached reference memory; the output is the model's last hidden layer
-        (``query_local_embeddings``) mean-pooled per window — the layer the
-        detection head itself reads, so it best fits retrieval. Windows are
-        normalized with the full-series statistics (``full_query_shared``).
-        Multi-channel input is embedded per channel and concatenated (the
-        published model is univariate).
+        cached reference memory. By default the selected hidden layer is
+        mean-pooled per window; ``pool="flatten"`` instead flattens the
+        selected hidden tensor. Windows are normalized with the full-series
+        statistics (``full_query_shared``). Multi-channel input is embedded
+        per channel and concatenated (the published model is univariate).
         """
         if not self._channels:
             raise RuntimeError(
