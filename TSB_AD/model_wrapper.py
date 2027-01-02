@@ -226,7 +226,7 @@ def run_RAFA_density_only(data, slidingWindow=100, n_neighbors=100,
                     global_normalize=True,
                     embeddings=False, embedding_model='anlu',
                     debug_csv=None, debug_label='',
-                    enable_pca=False, pca_ratio=0.1,
+                    pca_ratio=0.1,
                     low_weight_pca=False, low_weight_quantile=0.95):
     """RAFA (raw z-scored windows, w=100) with the DENSITY score only by
     default: ReLU(1 - count_in_radius / median_count_in_radius), the deficit
@@ -243,7 +243,7 @@ def run_RAFA_density_only(data, slidingWindow=100, n_neighbors=100,
                  use_knn_dist=use_knn_dist,
                  global_normalize=global_normalize,
                  embeddings=embeddings, embedding_model=embedding_model,
-                 enable_pca=enable_pca, pca_ratio=pca_ratio,
+                 pca_ratio=pca_ratio,
                  low_weight_pca=low_weight_pca,
                  low_weight_quantile=low_weight_quantile,
                  debug_csv=debug_csv)
@@ -261,7 +261,7 @@ def run_RAFA_distance_in_radius_only(data, slidingWindow=100, n_neighbors=100,
                     global_normalize=True,
                     embeddings=False, embedding_model='anlu',
                     debug_csv=None, debug_label='',
-                    enable_pca=False, pca_ratio=0.1,
+                    pca_ratio=0.1,
                     low_weight_pca=False, low_weight_quantile=0.95):
     """RAFA (raw z-scored windows, w=100) with the IN-RADIUS DISTANCE score
     only by default: clip(median in-radius neighbour distance / calibration
@@ -278,7 +278,7 @@ def run_RAFA_distance_in_radius_only(data, slidingWindow=100, n_neighbors=100,
                  use_knn_dist=use_knn_dist,
                  global_normalize=global_normalize,
                  embeddings=embeddings, embedding_model=embedding_model,
-                 enable_pca=enable_pca, pca_ratio=pca_ratio,
+                 pca_ratio=pca_ratio,
                  low_weight_pca=low_weight_pca,
                  low_weight_quantile=low_weight_quantile,
                  debug_csv=debug_csv)
@@ -296,7 +296,7 @@ def run_RAFA_all(data, slidingWindow=100, n_neighbors=100,
                     global_normalize=True,
                     embeddings=False, embedding_model='anlu',
                     debug_csv=None, debug_label='',
-                    enable_pca=False, pca_ratio=0.1,
+                    pca_ratio=0.1,
                     low_weight_pca=False, low_weight_quantile=0.95):
     """RAFA (raw z-scored windows, w=100) with ALL THREE scores enabled:
     final score = mean(density, in-radius distance, and the kNN-distance
@@ -316,7 +316,7 @@ def run_RAFA_all(data, slidingWindow=100, n_neighbors=100,
                  use_knn_dist=use_knn_dist,
                  global_normalize=global_normalize,
                  embeddings=embeddings, embedding_model=embedding_model,
-                 enable_pca=enable_pca, pca_ratio=pca_ratio,
+                 pca_ratio=pca_ratio,
                  low_weight_pca=low_weight_pca,
                  low_weight_quantile=low_weight_quantile,
                  debug_csv=debug_csv)
@@ -334,7 +334,7 @@ def run_RAFA_knn_only(data, slidingWindow=100, n_neighbors=100,
                     global_normalize=True,
                     embeddings=False, embedding_model='anlu',
                     debug_csv=None, debug_label='',
-                    enable_pca=False, pca_ratio=0.1,
+                    pca_ratio=0.1,
                     low_weight_pca=False, low_weight_quantile=0.95):
     """RAFA (raw z-scored windows, w=100) with the kNN-AVERAGE-DISTANCE
     score only: clip(mean distance to the NEAREST knn_k=50 genuine
@@ -350,7 +350,7 @@ def run_RAFA_knn_only(data, slidingWindow=100, n_neighbors=100,
                  use_knn_dist=use_knn_dist,
                  global_normalize=global_normalize,
                  embeddings=embeddings, embedding_model=embedding_model,
-                 enable_pca=enable_pca, pca_ratio=pca_ratio,
+                 pca_ratio=pca_ratio,
                  low_weight_pca=low_weight_pca,
                  low_weight_quantile=low_weight_quantile,
                  debug_csv=debug_csv)
@@ -368,7 +368,7 @@ def run_RAFA_dd(data, slidingWindow=100, n_neighbors=100,
                     global_normalize=True,
                     embeddings=False, embedding_model='anlu',
                     debug_csv=None, debug_label='',
-                    enable_pca=False, pca_ratio=0.1,
+                    pca_ratio=0.1,
                     low_weight_pca=False, low_weight_quantile=0.95):
     """RAFA (raw z-scored windows, w=100) with DENSITY + IN-RADIUS DISTANCE
     scores only (NO kNN-distance term):
@@ -384,7 +384,7 @@ def run_RAFA_dd(data, slidingWindow=100, n_neighbors=100,
                  use_knn_dist=use_knn_dist,
                  global_normalize=global_normalize,
                  embeddings=embeddings, embedding_model=embedding_model,
-                 enable_pca=enable_pca, pca_ratio=pca_ratio,
+                 pca_ratio=pca_ratio,
                  low_weight_pca=low_weight_pca,
                  low_weight_quantile=low_weight_quantile,
                  debug_csv=debug_csv)

@@ -316,15 +316,16 @@ def test_pca_ratio_uses_embedding_width():
             return Z[:, :self.width]
 
     d = RAFA(slidingWindow=200, embeddings=True,
-             enable_pca=True, pca_ratio=0.5)
+             low_weight_pca=True, pca_ratio=0.5)
     fake = SliceFT(8)
     d._ft = fake
     try:
         Z = np.random.default_rng(4).normal(0, 1, (10, 200))
         transform, transformed = d.pca_calibration(Z)
-        assert d._pca.n_components == 4
-        assert transformed.shape == (10, 4)
-        assert transform(Z[:2]).shape == (2, 4)
+        assert d._pca.n_components_ == 8
+        assert d._low_weight_count == 4
+        assert transformed.shape == (10, 8)
+        assert transform(Z[:2]).shape == (2, 8)
         assert fake.calls == [(10, 200), (2, 200)]
     finally:
         d.close()
@@ -332,13 +333,14 @@ def test_pca_ratio_uses_embedding_width():
 
 def test_pca_ratio_uses_window_width_without_embeddings():
     d = RAFA(slidingWindow=6, embeddings=False,
-             enable_pca=True, pca_ratio=0.5)
+             low_weight_pca=True, pca_ratio=0.5)
     try:
         # Two flattened channels: feature width 12 must not replace W=6.
         Z = np.random.default_rng(5).normal(0, 1, (20, 12))
         _, transformed = d.pca_calibration(Z)
-        assert d._pca.n_components == 3
-        assert transformed.shape == (20, 3)
+        assert d._pca.n_components_ == 12
+        assert d._low_weight_count == 3
+        assert transformed.shape == (20, 12)
     finally:
         d.close()
 
@@ -365,7 +367,6 @@ def test_low_weight_calibration_and_formula():
         assert d._low_weight_upper == upper
         expected = np.clip((magnitudes - median) / (upper - median), 0, 1)
         assert np.allclose(d._low_weight_score(Z), expected)
-        assert d._query_space(Z) is Z
         assert not d.use_density
     finally:
         d.close()
@@ -447,7 +448,6 @@ def test_low_weight_wrapper_smoke():
         "use_knn_dist": False,
         "global_normalize": True,
         "embeddings": False,
-        "enable_pca": False,
         "low_weight_pca": True,
         "low_weight_quantile": 0.95,
         "pca_ratio": 0.1,
@@ -465,7 +465,7 @@ def test_low_weight_wrapper_smoke():
     assert scores.std() > 0.0
 
 
-def test_low_weight_defaults_and_mode_validation():
+def test_low_weight_defaults_and_validation():
     d = RAFA(low_weight_pca=True)
     try:
         assert d.pca_ratio == 0.1
@@ -473,8 +473,8 @@ def test_low_weight_defaults_and_mode_validation():
     finally:
         d.close()
 
-    for kwargs in ({"enable_pca": True, "low_weight_pca": True},
-                   {"low_weight_pca": True, "low_weight_quantile": 0.5}):
+    for kwargs in ({"low_weight_pca": True, "low_weight_quantile": 0.5},
+                   {"low_weight_pca": True, "pca_ratio": 0.0}):
         try:
             RAFA(**kwargs)
             raised = False

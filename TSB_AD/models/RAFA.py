@@ -138,32 +138,29 @@ class RAFA(BaseDetector):
         Enable foundation-model embeddings (default False). When True, every
         window is embedded with the foundation model before ingest, and
         queries are embedded identically at retrieval, so all vector-DB
-        distances are measured in the embedding space. With ``enable_pca``,
-        RAFA applies embeddings before PCA itself; otherwise VectorDB applies
-        them. The whole implementation lives in :mod:`TSB_AD.models.FT`.
+        distances are measured in the embedding space. With
+        ``low_weight_pca``, RAFA also embeds windows before fitting the
+        auxiliary PCA. The whole implementation lives in
+        :mod:`TSB_AD.models.FT`.
     embedding_model : str
         Foundation model name, passed straight to ``FT`` (see
         :mod:`TSB_AD.models.FT`); valid names are ``FT.VALID_MODELS``
         (currently ``"anlu"``).
-    enable_pca : bool
-        Apply PCA before ingestion and to every query (default False). When
-        embeddings are enabled, the order is embeddings -> PCA in both paths.
-        Mutually exclusive with ``low_weight_pca``.
     low_weight_pca : bool
         Fit full PCA and add an auxiliary score from the lowest-variance
         components without remapping VectorDB ingestion or queries (default
         False). The existing density and distance scores keep their input
-        representation. Mutually exclusive with ``enable_pca``.
+        representation.
     low_weight_quantile : float
         Upper calibration quantile for the low-component magnitude score, in
         ``(0.5, 1]`` (default 0.95). Scores are zero at or below the calibration
         median and one at or above this upper threshold.
     pca_ratio : float
-        Portion of the feature width used for PCA, in ``(0, 1]`` (default 0.1).
-        With embeddings, the width is the post-embedding output width; without
-        embeddings, it is ``slidingWindow``. ``enable_pca`` retains the
-        highest-variance ratio; ``low_weight_pca`` fits all components and uses
-        the lowest-variance ratio for its auxiliary score. The actual count is
+        Portion of the feature width used for the low-weight PCA score, in
+        ``(0, 1]`` (default 0.1). With embeddings, the width is the
+        post-embedding output width; without embeddings, it is
+        ``slidingWindow``. RAFA fits all components and uses the
+        lowest-variance ratio for its auxiliary score. The actual count is
         capped at the number of windows and features.
     """
 
@@ -180,8 +177,8 @@ class RAFA(BaseDetector):
                  chunk_size=None, debug_csv=None,
                  global_normalize=True,
                  embeddings=False, embedding_model="anlu",
-                 enable_pca=False, pca_ratio=0.1,
-                 low_weight_pca=False, low_weight_quantile=0.95):
+                 pca_ratio=0.1, low_weight_pca=False,
+                 low_weight_quantile=0.95):
         super().__init__(contamination=contamination)
         # Default ON: z-score the WHOLE series (global mean/std per feature)
         # before windowing, so every window — at ingest AND scoring time —
@@ -191,17 +188,14 @@ class RAFA(BaseDetector):
         # ---- embedding mode (default OFF; opt-in via embeddings=True) ---- #
         # When on, windows are embedded with a foundation model BEFORE ingest
         # and queries are embedded the same way at retrieval. VectorDB applies
-        # the embedding function in the non-PCA path; the PCA path applies it
-        # before fitting and transforming. RAFA only holds the on/off flag and
-        # the model name; the whole implementation lives in FT
+        # the embedding function for its vector space; low_weight_pca also
+        # applies it before fitting the auxiliary PCA. RAFA only holds the
+        # on/off flag and the model name; the whole implementation lives in FT
         # (TSB_AD/models/FT.py) — see _embed() below.
         self.embeddings = bool(embeddings)
         self.embedding_model = str(embedding_model)
         self._ft = None
-        self.enable_pca = bool(enable_pca)
         self.low_weight_pca = bool(low_weight_pca)
-        if self.enable_pca and self.low_weight_pca:
-            raise ValueError("enable_pca and low_weight_pca are mutually exclusive")
         self.pca_ratio = float(pca_ratio)
         if not 0.0 < self.pca_ratio <= 1.0:
             raise ValueError("pca_ratio must be in the interval (0, 1]")
@@ -328,20 +322,18 @@ class RAFA(BaseDetector):
         The ONE embedding function in RAFA: the implementation is just
         ``model.embed`` and lives in FT (TSB_AD/models/FT.py), which
         dispatches on the chosen ``embedding_model``. VectorDB applies this
-        at ingest and query time in the non-PCA path; the PCA path applies it
-        before PCA so stored vectors and queries live in the same space.
+        at ingest and query time for its vector space; low_weight_pca also
+        applies it before the auxiliary PCA transform.
         """
         return self._ft.embed(Z)
 
     # ------------------------------------------------------------------ #
     def pca_calibration(self, Z):
-        """Fit PCA on all windows and return ``(transform, transformed_Z)``.
+        """Fit full PCA and calibrate the low-component magnitude score.
 
         When embeddings are enabled, PCA is fitted on the embedded windows.
-        ``enable_pca`` retains the highest-variance ratio of components and
-        remaps ingestion and queries. ``low_weight_pca`` instead fits all
-        components, calibrates magnitudes for the lowest-variance ratio, and
-        leaves ingestion and VectorDB queries in the unremapped space.
+        The returned transform is used only by the auxiliary score; VectorDB
+        ingestion and queries remain in their unremapped space.
         """
         self._pca = None
         self._pca_transform = None
@@ -357,22 +349,18 @@ class RAFA(BaseDetector):
             Z = self._embed(Z)
         ratio_basis = Z.shape[1] if self.embeddings else self.slidingWindow
         ratio_components = max(1, int(ratio_basis * self.pca_ratio))
-        if self.low_weight_pca:
-            n_components = min(Z.shape[0], Z.shape[1])
-        else:
-            n_components = min(ratio_components, Z.shape[0], Z.shape[1])
+        n_components = min(Z.shape[0], Z.shape[1])
         pca = PCA(n_components=n_components, random_state=0)
         transformed = pca.fit_transform(Z)
         if not np.isfinite(transformed).all():
             raise RuntimeError("PCA produced non-finite transformed windows")
 
-        if self.low_weight_pca:
-            self._low_weight_count = min(ratio_components, n_components)
-            magnitudes = self._low_component_magnitude(
-                transformed, self._low_weight_count)
-            self._low_weight_median = float(np.median(magnitudes))
-            self._low_weight_upper = float(
-                np.quantile(magnitudes, self.low_weight_quantile))
+        self._low_weight_count = min(ratio_components, n_components)
+        magnitudes = self._low_component_magnitude(
+            transformed, self._low_weight_count)
+        self._low_weight_median = float(np.median(magnitudes))
+        self._low_weight_upper = float(
+            np.quantile(magnitudes, self.low_weight_quantile))
 
         embed = self._embed if self.embeddings else None
 
@@ -385,19 +373,6 @@ class RAFA(BaseDetector):
         self._pca = pca
         self._pca_transform = transform
         return transform, transformed
-
-    def _query_space(self, Z):
-        """Put query windows in the space used by the VectorDB.
-
-        ``low_weight_pca`` deliberately returns unremapped windows here; its
-        auxiliary score applies the fitted PCA transform separately.
-        """
-        if not self.enable_pca:
-            return Z
-        if self._pca_transform is None:
-            raise RuntimeError("pca_calibration must run before PCA queries")
-        Z = np.atleast_2d(np.asarray(Z))
-        return self._pca_transform(Z)
 
     @staticmethod
     def _low_component_magnitude(coefficients, count):
@@ -466,7 +441,6 @@ class RAFA(BaseDetector):
         """
         Z = np.asarray(Z, dtype=np.float64)
         gidx = np.asarray(gidx, dtype=np.int64)
-        Z = self._query_space(Z)
         W = self.slidingWindow
         M = Z.shape[0]
         self._k_calibrated = self._k_for(M)
@@ -580,7 +554,6 @@ class RAFA(BaseDetector):
 
         The score range is [0, 1]; higher is more anomalous.
         """
-        Z = self._query_space(Z)
         M = Z.shape[0]
         W = self.slidingWindow  # timestep units (Z may be (M, d*W) when multivariate)
         if self._k_calibrated is None:
@@ -833,15 +806,11 @@ class RAFA(BaseDetector):
         Z, idx = self._make_windows(X)
         gidx = np.asarray(idx)  # window start positions within this chunk
         try:
-            ingest_Z = Z
-            if self.enable_pca:
-                # Fit on ALL windows before ingestion; queries reuse this fit.
-                _, ingest_Z = self.pca_calibration(Z)
-            elif self.low_weight_pca:
+            if self.low_weight_pca:
                 # Calibrate the auxiliary score but keep raw Z for ingestion.
                 self.pca_calibration(Z)
             # ---- 2) ingest ALL window rows into ONE vector DB ----------- #
-            self.ingest_series(ingest_Z, gidx)
+            self.ingest_series(Z, gidx)
             # ---- 3) calibrate (k + radius + baselines) via the vector DB  #
             # (n < 2W already raised above, so calibration always has at least
             # one genuine (W-separated) neighbour pair to work with.)
@@ -912,18 +881,15 @@ class RAFA(BaseDetector):
         Parameters
         ----------
         Z : array-like, shape (M, dim)
-            Windows to ingest. These are already PCA-transformed when
-            ``enable_pca=True``; otherwise VectorDB applies embeddings itself.
+            Raw windows to ingest. VectorDB applies embeddings itself when
+            enabled; the auxiliary PCA never remaps these rows.
         gidx : array-like of int, shape (M,)
             GLOBAL window start positions used as the ingestion IDs.
         """
-        if self.enable_pca and self._pca_transform is None:
-            raise RuntimeError("pca_calibration must run before PCA ingestion")
         gidx = np.asarray(gidx)
         self._db_dir = tempfile.mkdtemp(prefix="rafa_")
         self._run_id = os.path.basename(self._db_dir)
-        embedding_fn = (self._embed if self.embeddings and not self.enable_pca
-                        else None)
+        embedding_fn = self._embed if self.embeddings else None
         self._db = VectorDB(path=self._db_dir, embedding_fn=embedding_fn)
         # Chroma rejects names with trailing non-alphanumerics (mkdtemp
         # produces e.g. "rafa_bho89x1_"); strip trailing underscores.
