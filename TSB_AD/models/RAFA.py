@@ -149,15 +149,21 @@ class RAFA(BaseDetector):
         all hidden values (``T * width`` per channel for ``local`` and
         ``anomaly``).
     max_ram_gb : float, optional
-        RAM budget per VectorDB shard (GB).  When set, ingestion spills
-        into additional Chroma collections once the estimated per-shard
-        memory limit is reached; queries fan out to all shards and merge
-        by distance.  None disables sharding (default).
+        RAM budget for the vector DB (GB).  When set, the window stride
+        is recalculated so the number of stored windows — spaced across
+        the WHOLE series span — keeps the estimated HNSW index within
+        the budget (``dim * 4 bytes * 2.0`` per vector).  The same
+        subsampled window set is ingested, calibrated and scored, so
+        both memory and runtime stay bounded.  None keeps the base
+        ``step`` unchanged (default).
     """
 
     # Global score-selection target, intentionally not a constructor parameter.
     # The estimate uses stride == W; window size and the actual step are fixed.
     min_number_windows = 5
+    # Conservative per-vector memory estimate for the HNSW index: raw
+    # float32 bytes (dim * 4) times an overhead factor for the graph links.
+    _HNSW_OVERHEAD_FACTOR = 2.0
 
     def __init__(self, slidingWindow=100, n_neighbors=100,
                  radius_percentile=0.15, calib_samples=1000,
@@ -185,6 +191,7 @@ class RAFA(BaseDetector):
         self.embedding_model = str(embedding_model)
         self.embedding_pool = str(embedding_pool).lower()
         self.max_ram_gb = max_ram_gb
+        self._emb_dim = None   # probed embedding dim, cached per fit()
         if self.embedding_pool not in FT.VALID_POOLS:
             raise ValueError(
                 f"embedding_pool={embedding_pool!r} is not supported; "
@@ -253,6 +260,45 @@ class RAFA(BaseDetector):
                 flush=True,
             )
 
+    def _vector_dim(self, d):
+        """Dimension of one stored vector: the embedding dim when embeddings
+        are on (probed once per fit through FT), else the raw flattened
+        window dim (W * d)."""
+        if not self.embeddings:
+            return self.slidingWindow * d
+        if self._emb_dim is None:
+            W = self.slidingWindow
+            probe = np.zeros((1, W * d), dtype=np.float32)
+            self._emb_dim = int(self._ft.embed(probe).shape[1])
+        return self._emb_dim
+
+    def _budget_step(self, n, d):
+        """Effective window stride under the vector-DB RAM budget.
+
+        When ``max_ram_gb`` is set, the stored-window count is capped so
+        the estimated HNSW index fits the budget; the stride is increased
+        until the count fits, spacing the windows across the WHOLE series
+        span.  Returns ``self.step`` unchanged when the budget is not
+        binding (or no budget is set).
+        """
+        step = self.step
+        if self.max_ram_gb is None:
+            return step
+        ws = self.slidingWindow
+        dim = self._vector_dim(d)
+        bytes_per_vec = dim * 4 * self._HNSW_OVERHEAD_FACTOR
+        max_windows = max(2, int(self.max_ram_gb * 1024**3 / bytes_per_vec))
+        m0 = (n - ws) // step + 1
+        if m0 <= max_windows:
+            return step
+        new_step = max(step, -(-(n - ws) // max_windows))   # ceil division
+        m1 = (n - ws) // new_step + 1
+        print(f"RAFA: vector-DB budget {self.max_ram_gb:g}GB, dim={dim} -> "
+              f"max {max_windows} windows; stride {step} -> {new_step} "
+              f"({m0} -> {m1} windows spanning the whole series)",
+              flush=True)
+        return new_step
+
     def _make_windows(self, X):
         """Strided windows of the raw series (no normalization).
 
@@ -260,8 +306,11 @@ class RAFA(BaseDetector):
           - 1D array of shape (n,) for a univariate series
           - 2D array of shape (n, d) for a multivariate series (d channels)
 
-        Windows are taken every ``self.step``-th start (default 25; set
-        step=1 for all contiguous windows).
+        Windows are taken every ``step``-th start (default 25; set
+        step=1 for all contiguous windows).  When ``max_ram_gb`` is set,
+        the stride is increased by :meth:`_budget_step` so the window
+        count fits the vector-DB RAM budget, spacing the windows across
+        the whole span.
 
         Returns (Z, idx) where Z has shape (M, W) for univariate input or
         (M, d*W) for multivariate input (each d×W window flattened), and
@@ -283,7 +332,8 @@ class RAFA(BaseDetector):
         if n < ws:
             raise ValueError(
                 f"series length {n} is too short for RAFA window size {ws}")
-        idx = np.arange(0, n - ws + 1, self.step)   # strided window starts
+        step = self._budget_step(n, d)
+        idx = np.arange(0, n - ws + 1, step)   # strided window starts
         if d == 1:
             Z = np.lib.stride_tricks.sliding_window_view(X, ws)[idx].copy()
         else:
@@ -661,6 +711,7 @@ class RAFA(BaseDetector):
             raise ValueError(f"X must be 1D (n,) or 2D (n, d); got shape {X.shape}")
         n = X.shape[0]
         self._knn_only_fallback = False
+        self._emb_dim = None   # re-probe the embedding dim for this fit
         if self.global_normalize:
             X = self._global_normalize(X)
         if self.embeddings:
@@ -792,8 +843,7 @@ class RAFA(BaseDetector):
         self._db_dir = tempfile.mkdtemp(prefix="rafa_")
         self._run_id = os.path.basename(self._db_dir)
         embedding_fn = self._embed if self.embeddings else None
-        self._db = VectorDB(path=self._db_dir, embedding_fn=embedding_fn,
-                            max_ram_gb=self.max_ram_gb)
+        self._db = VectorDB(path=self._db_dir, embedding_fn=embedding_fn)
         # Chroma rejects names with trailing non-alphanumerics (mkdtemp
         # produces e.g. "rafa_bho89x1_"); strip trailing underscores.
         self._db.set_collection(name=self._run_id.rstrip("_"))
