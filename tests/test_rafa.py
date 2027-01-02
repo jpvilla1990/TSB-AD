@@ -175,6 +175,48 @@ def test_too_short_for_window_raises():
     assert raised, "expected ValueError for n < 2W"
 
 
+def test_min_window_score_selection_boundary():
+    d = RAFA(slidingWindow=100)
+    try:
+        assert d.min_number_windows == 5
+        d._set_knn_only_fallback(499)
+        assert d._knn_only_fallback
+        assert d.slidingWindow == 100
+        d._set_knn_only_fallback(500)
+        assert not d._knn_only_fallback
+        assert d.slidingWindow == 100
+    finally:
+        d.close()
+
+
+def test_min_window_fallback_selects_knn_only():
+    d = RAFA(slidingWindow=100, use_density=True,
+             use_distance_in_radius=True, use_knn_dist=True)
+    try:
+        d._db = object()
+        d._radius = 1.0
+        d._calib_med = 2.0
+        d._median_s_in_r = 4.0
+        s_in_r = np.array([2.0, 4.0])
+        med_dist = np.array([2.0, 4.0])
+        mean_dist_all = np.array([2.0, 4.0])
+        d._score_windows = lambda Z, radius, gidx: (
+            s_in_r, med_dist, mean_dist_all)
+        Z = np.zeros((2, 100))
+        gidx = np.array([0, 100])
+        dens = np.maximum(1.0 - s_in_r / 4.0, 0.0)
+        dist = np.clip(med_dist / 2.0 - 1.0, 0.0, 1.0)
+        knn = np.clip(mean_dist_all / 2.0 - 1.0, 0.0, 1.0)
+
+        d._knn_only_fallback = False
+        assert np.allclose(d._score_all_windows(Z, gidx),
+                           (dens + dist + knn) / 3.0)
+        d._knn_only_fallback = True
+        assert np.allclose(d._score_all_windows(Z, gidx), knn)
+    finally:
+        d.close()
+
+
 # --------------------------------------------------------------------------- #
 # 5. Scoring path vs. brute force
 # --------------------------------------------------------------------------- #
@@ -299,6 +341,187 @@ def test_scoring_matches_brute_force():
     assert diff.max() < 0.1, f"max diff {diff.max()}"
     assert diff.mean() < 0.05, f"mean diff {diff.mean()}"
     d.close()
+
+
+# --------------------------------------------------------------------------- #
+# 6. PCA ratio basis
+# --------------------------------------------------------------------------- #
+def test_pca_ratio_uses_embedding_width():
+    class SliceFT:
+        def __init__(self, width):
+            self.width = width
+            self.calls = []
+
+        def embed(self, Z):
+            Z = np.asarray(Z)
+            self.calls.append(Z.shape)
+            return Z[:, :self.width]
+
+    d = RAFA(slidingWindow=200, embeddings=True,
+             enable_pca=True, pca_ratio=0.5)
+    fake = SliceFT(8)
+    d._ft = fake
+    try:
+        Z = np.random.default_rng(4).normal(0, 1, (10, 200))
+        transform, transformed = d.pca_calibration(Z)
+        assert d._pca.n_components == 4
+        assert transformed.shape == (10, 4)
+        assert transform(Z[:2]).shape == (2, 4)
+        assert fake.calls == [(10, 200), (2, 200)]
+    finally:
+        d.close()
+
+
+def test_pca_ratio_uses_window_width_without_embeddings():
+    d = RAFA(slidingWindow=6, embeddings=False,
+             enable_pca=True, pca_ratio=0.5)
+    try:
+        # Two flattened channels: feature width 12 must not replace W=6.
+        Z = np.random.default_rng(5).normal(0, 1, (20, 12))
+        _, transformed = d.pca_calibration(Z)
+        assert d._pca.n_components == 3
+        assert transformed.shape == (20, 3)
+    finally:
+        d.close()
+
+
+# --------------------------------------------------------------------------- #
+# 7. Low-weight PCA auxiliary score
+# --------------------------------------------------------------------------- #
+def test_low_weight_calibration_and_formula():
+    d = RAFA(slidingWindow=4, embeddings=False, low_weight_pca=True,
+             pca_ratio=0.5, low_weight_quantile=0.95,
+             use_density=False, use_distance_in_radius=False,
+             use_knn_dist=False)
+    try:
+        Z = np.random.default_rng(6).normal(0, 1, (8, 4))
+        _, transformed = d.pca_calibration(Z)
+        assert d._pca.n_components_ == 4
+        assert d._low_weight_count == 2
+        assert transformed.shape == (8, 4)
+        magnitudes = d._low_component_magnitude(
+            transformed, d._low_weight_count)
+        median = np.median(magnitudes)
+        upper = np.quantile(magnitudes, 0.95)
+        assert d._low_weight_median == median
+        assert d._low_weight_upper == upper
+        expected = np.clip((magnitudes - median) / (upper - median), 0, 1)
+        assert np.allclose(d._low_weight_score(Z), expected)
+        assert d._query_space(Z) is Z
+        assert not d.use_density
+    finally:
+        d.close()
+
+
+def test_low_weight_score_uses_lowest_components():
+    d = RAFA(slidingWindow=4, low_weight_pca=True)
+    try:
+        d._pca_transform = lambda Z: np.array([
+            [99, 99, 2, 2],
+            [99, 99, 4, 4],
+            [99, 99, 3, 3],
+            [99, 99, 0, 0],
+        ], dtype=float)
+        d._low_weight_count = 2
+        d._low_weight_median = 2.0
+        d._low_weight_upper = 4.0
+        Z = np.zeros((4, 4))
+        assert np.allclose(d._low_weight_score(Z), [0, 1, 0.5, 0])
+    finally:
+        d.close()
+
+
+def test_low_weight_only_ingests_raw_windows():
+    d = RAFA(slidingWindow=2, step=1, low_weight_pca=True,
+             pca_ratio=0.5, use_density=False,
+             use_distance_in_radius=False, use_knn_dist=False)
+    captured = {}
+    try:
+        d.ingest_series = lambda Z, gidx: captured.update(
+            Z=Z.copy(), gidx=gidx.copy())
+        d._calibrate_pooled = lambda Z, gidx: None
+        d._score_all_windows = lambda Z, gidx: np.zeros(len(gidx))
+        X = np.arange(8, dtype=float)
+        timeline = d.fit_chunk(X)
+        expected, _ = d._make_windows(X)
+        assert np.allclose(captured["Z"], expected)
+        assert timeline.shape == X.shape
+    finally:
+        d.close()
+
+
+def test_low_weight_only_skips_existing_score_fallback():
+    d = RAFA(slidingWindow=100, low_weight_pca=True,
+             use_density=False, use_distance_in_radius=False,
+             use_knn_dist=False)
+    try:
+        assert not d.use_density
+        d._db = object()
+        d._radius = 1.0
+        d._calib_med = 2.0
+        d._median_s_in_r = 4.0
+        d._score_windows = lambda Z, radius, gidx: (
+            np.array([2.0, 4.0]), np.array([2.0, 4.0]),
+            np.array([2.0, 4.0]))
+        d._low_weight_score = lambda Z: np.array([0.25, 0.75])
+        d._knn_only_fallback = True
+        Z = np.zeros((2, 100))
+        gidx = np.array([0, 100])
+        assert np.allclose(d._score_all_windows(Z, gidx), [0.25, 0.75])
+    finally:
+        d.close()
+
+
+def test_low_weight_wrapper_smoke():
+    from TSB_AD.model_wrapper import run_RAFA_all
+
+    hp = {
+        "slidingWindow": 100,
+        "n_neighbors": 100,
+        "radius_percentile": 0.4,
+        "calib_samples": 1000,
+        "margin": 20,
+        "k_min": 200,
+        "step": 25,
+        "n_jobs": 1,
+        "use_density": False,
+        "use_distance_in_radius": False,
+        "use_knn_dist": False,
+        "global_normalize": True,
+        "embeddings": False,
+        "enable_pca": False,
+        "low_weight_pca": True,
+        "low_weight_quantile": 0.95,
+        "pca_ratio": 0.1,
+    }
+    rng = np.random.default_rng(11)
+    t = np.arange(1200)
+    data = (np.sin(2 * np.pi * t / 40) +
+            0.05 * rng.normal(0, 1, len(t)))[:, None]
+    data[600:610, 0] += 5.0
+    scores = np.asarray(run_RAFA_all(data, **hp)).ravel()
+    assert scores.shape == (len(data),)
+    assert np.isfinite(scores).all()
+    assert scores.min() >= 0.0 and scores.max() <= 1.0
+    assert scores.std() > 0.0
+
+
+def test_low_weight_defaults_and_mode_validation():
+    d = RAFA(low_weight_pca=True)
+    try:
+        assert d.pca_ratio == 0.1
+        assert d.low_weight_quantile == 0.95
+    finally:
+        d.close()
+
+    for kwargs in ({"enable_pca": True, "low_weight_pca": True},
+                   {"low_weight_pca": True, "low_weight_quantile": 0.5}):
+        try:
+            RAFA(**kwargs)
+            raised = False
+        except ValueError:
+            raised = True
+        assert raised, kwargs
 
 
 def _run_all():
