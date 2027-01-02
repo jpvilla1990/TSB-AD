@@ -149,13 +149,13 @@ class RAFA(BaseDetector):
         all hidden values (``T * width`` per channel for ``local`` and
         ``anomaly``).
     max_ram_gb : float, optional
-        RAM budget for the vector DB (GB).  When set, the window stride
-        is recalculated so the number of stored windows — spaced across
-        the WHOLE series span — keeps the estimated HNSW index within
-        the budget (``dim * 4 bytes * 2.0`` per vector).  The same
-        subsampled window set is ingested, calibrated and scored, so
-        both memory and runtime stay bounded.  None keeps the base
-        ``step`` unchanged (default).
+        RAM budget for the reference vector DB (GB).  When set, ingestion
+        stores a uniformly subsampled set of windows — every k-th window
+        of the full inference set, spanning the whole series span — capped
+        so the estimated HNSW index (``dim * 4 bytes * 2.0`` per vector)
+        fits the budget.  Inference keeps the original ``step`` and scores
+        EVERY window against this reference.  None ingests all windows
+        (default).
     """
 
     # Global score-selection target, intentionally not a constructor parameter.
@@ -272,32 +272,33 @@ class RAFA(BaseDetector):
             self._emb_dim = int(self._ft.embed(probe).shape[1])
         return self._emb_dim
 
-    def _budget_step(self, n, d):
-        """Effective window stride under the vector-DB RAM budget.
+    def _reference_subset(self, Z, gidx):
+        """Uniformly subsample the window set for the reference DB (ingest).
 
-        When ``max_ram_gb`` is set, the stored-window count is capped so
-        the estimated HNSW index fits the budget; the stride is increased
-        until the count fits, spacing the windows across the WHOLE series
-        span.  Returns ``self.step`` unchanged when the budget is not
-        binding (or no budget is set).
+        When ``max_ram_gb`` is set, the reference collection stores at most
+        ``max_windows`` windows (budget / estimated per-vector bytes), taken
+        as every k-th window of the full inference set — spaced across the
+        WHOLE series span.  Inference keeps the original stride and scores
+        every window against this reference.  Returns ``(Z, gidx)``
+        unchanged when no budget is set or the full set already fits.
         """
-        step = self.step
-        if self.max_ram_gb is None:
-            return step
-        ws = self.slidingWindow
+        M = Z.shape[0]
+        if self.max_ram_gb is None or M <= 1:
+            return Z, gidx
+        W = self.slidingWindow
+        d = max(1, Z.shape[1] // W)
         dim = self._vector_dim(d)
         bytes_per_vec = dim * 4 * self._HNSW_OVERHEAD_FACTOR
         max_windows = max(2, int(self.max_ram_gb * 1024**3 / bytes_per_vec))
-        m0 = (n - ws) // step + 1
-        if m0 <= max_windows:
-            return step
-        new_step = max(step, -(-(n - ws) // max_windows))   # ceil division
-        m1 = (n - ws) // new_step + 1
+        if M <= max_windows:
+            return Z, gidx
+        k = -(-M // max_windows)   # ceil: keep every k-th window
         print(f"RAFA: vector-DB budget {self.max_ram_gb:g}GB, dim={dim} -> "
-              f"max {max_windows} windows; stride {step} -> {new_step} "
-              f"({m0} -> {m1} windows spanning the whole series)",
-              flush=True)
-        return new_step
+              f"reference capped at {max_windows} windows: every {k}-th of "
+              f"{M} (ingest stride {self.step} -> {self.step * k}); "
+              f"inference keeps stride {self.step} and scores all {M} "
+              f"windows", flush=True)
+        return Z[::k], gidx[::k]
 
     def _make_windows(self, X):
         """Strided windows of the raw series (no normalization).
@@ -306,11 +307,10 @@ class RAFA(BaseDetector):
           - 1D array of shape (n,) for a univariate series
           - 2D array of shape (n, d) for a multivariate series (d channels)
 
-        Windows are taken every ``step``-th start (default 25; set
-        step=1 for all contiguous windows).  When ``max_ram_gb`` is set,
-        the stride is increased by :meth:`_budget_step` so the window
-        count fits the vector-DB RAM budget, spacing the windows across
-        the whole span.
+        Windows are taken every ``self.step``-th start (default 25; set
+        step=1 for all contiguous windows).  This is the INFERENCE set:
+        every window is scored.  The reference DB may store a subsample
+        of it (see :meth:`_reference_subset`).
 
         Returns (Z, idx) where Z has shape (M, W) for univariate input or
         (M, d*W) for multivariate input (each d×W window flattened), and
@@ -332,8 +332,7 @@ class RAFA(BaseDetector):
         if n < ws:
             raise ValueError(
                 f"series length {n} is too short for RAFA window size {ws}")
-        step = self._budget_step(n, d)
-        idx = np.arange(0, n - ws + 1, step)   # strided window starts
+        idx = np.arange(0, n - ws + 1, self.step)   # strided window starts
         if d == 1:
             Z = np.lib.stride_tricks.sliding_window_view(X, ws)[idx].copy()
         else:
@@ -385,7 +384,8 @@ class RAFA(BaseDetector):
 
         1. ``k`` = :meth:`_k_for` (stored as ``self._k_calibrated``; the
            very fetch count reused at inference time).
-        2. Sample <= ``calib_samples`` (1000) rows from the collection.
+        2. Sample <= ``calib_samples`` (1000) rows from the inference
+           window set (original stride).
         3. Query Chroma for the ``k`` nearest neighbours of each sampled
            row; drop invalid slots and non-genuine rows (|dt| < W) — the
            SAME filter inference uses.
@@ -731,10 +731,12 @@ class RAFA(BaseDetector):
     def fit_chunk(self, X):
         """Build the self-reference index, calibrate, and score one chunk.
 
-        Flow: window the chunk -> ingest all windows into ONE Chroma DB ->
+        Flow: window the chunk at the original stride -> ingest the
+        budget-subsampled reference windows into ONE Chroma DB ->
         calibrate k, radius and baselines BY QUERYING THAT DB (<= 1000
         sampled rows, same genuine-neighbour filter as inference) -> score
-        every window against the collection with the calibrated k.
+        EVERY window (original stride) against the reference collection
+        with the calibrated k.
 
         Parameters
         ----------
@@ -759,17 +761,18 @@ class RAFA(BaseDetector):
                 f"{self.slidingWindow}: at least {2 * self.slidingWindow} "
                 f"samples are required so every window has a non-overlapping "
                 f"genuine neighbour for calibration. Provide a longer series.")
-        # ---- 1) window the chunk (one matrix) --------------------------- #
+        # ---- 1) window the chunk at the ORIGINAL stride (inference) ---- #
         Z, idx = self._make_windows(X)
         gidx = np.asarray(idx)  # window start positions within this chunk
         try:
-            # ---- 2) ingest ALL window rows into ONE vector DB ----------- #
-            self.ingest_series(Z, gidx)
+            # ---- 2) ingest the budget-subsampled REFERENCE set ---------- #
+            Z_ref, gidx_ref = self._reference_subset(Z, gidx)
+            self.ingest_series(Z_ref, gidx_ref)
             # ---- 3) calibrate (k + radius + baselines) via the vector DB  #
             # (n < 2W already raised above, so calibration always has at least
             # one genuine (W-separated) neighbour pair to work with.)
             self._calibrate_pooled(Z, gidx)
-            # ---- 4) score every window against the collection ----------- #
+            # ---- 4) score EVERY window (original stride) ---------------- #
             win_score = self._score_all_windows(Z, gidx)
         finally:
             self._close_db()  # release the DB regardless of scoring outcome
