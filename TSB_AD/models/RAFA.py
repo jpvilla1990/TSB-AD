@@ -152,9 +152,10 @@ class RAFA(BaseDetector):
         False). The existing density and distance scores keep their input
         representation.
     low_weight_quantile : float
-        Upper calibration quantile for the low-component magnitude score, in
-        ``(0.5, 1]`` (default 0.95). Scores are zero at or below the calibration
-        median and one at or above this upper threshold.
+        Upper magnitude quantile for the low-component score, in ``(0.5, 1]``
+        (default 0.95). The median and this quantile are measured on the first
+        scored window set. Scores are zero at or below that median and one at
+        or above this upper threshold.
     pca_ratio : float
         Portion of the feature width used for the low-weight PCA score, in
         ``(0, 1]`` (default 0.1). With embeddings, the width is the
@@ -219,7 +220,7 @@ class RAFA(BaseDetector):
         #   use_density            -> ReLU(1 - count_in_radius / median_count_in_radius)
         #   use_distance_in_radius -> clip(median_dist_in_radius / calib_median_dist - 1, 0, 1)
         #   use_knn_dist           -> clip(mean_dist_to_nearest_knn_k / calib_median_dist - 1, 0, 1)
-        #   low_weight_pca         -> low-component magnitude above its calibrated median
+        #   low_weight_pca         -> low-component magnitude above its measured median
         # (if all are off we fall back to density so a run never degrades)
         self.use_density = bool(use_density)
         self.use_distance_in_radius = bool(use_distance_in_radius)
@@ -329,11 +330,12 @@ class RAFA(BaseDetector):
 
     # ------------------------------------------------------------------ #
     def pca_calibration(self, Z):
-        """Fit full PCA and calibrate the low-component magnitude score.
+        """Fit full PCA and select low components for inference-time scoring.
 
         When embeddings are enabled, PCA is fitted on the embedded windows.
-        The returned transform is used only by the auxiliary score; VectorDB
-        ingestion and queries remain in their unremapped space.
+        Calibration only fits PCA; it does not transform windows. The returned
+        callable transforms windows later for the auxiliary score, while
+        VectorDB ingestion and queries remain in their unremapped space.
         """
         self._pca = None
         self._pca_transform = None
@@ -351,16 +353,10 @@ class RAFA(BaseDetector):
         ratio_components = max(1, int(ratio_basis * self.pca_ratio))
         n_components = min(Z.shape[0], Z.shape[1])
         pca = PCA(n_components=n_components, random_state=0)
-        transformed = pca.fit_transform(Z)
-        if not np.isfinite(transformed).all():
-            raise RuntimeError("PCA produced non-finite transformed windows")
-
+        pca.fit(Z)
+        if not np.isfinite(pca.components_).all():
+            raise RuntimeError("PCA produced non-finite components")
         self._low_weight_count = min(ratio_components, n_components)
-        magnitudes = self._low_component_magnitude(
-            transformed, self._low_weight_count)
-        self._low_weight_median = float(np.median(magnitudes))
-        self._low_weight_upper = float(
-            np.quantile(magnitudes, self.low_weight_quantile))
 
         embed = self._embed if self.embeddings else None
 
@@ -372,7 +368,7 @@ class RAFA(BaseDetector):
 
         self._pca = pca
         self._pca_transform = transform
-        return transform, transformed
+        return transform
 
     @staticmethod
     def _low_component_magnitude(coefficients, count):
@@ -385,15 +381,22 @@ class RAFA(BaseDetector):
         return magnitudes
 
     def _low_weight_score(self, Z):
-        """Score low-component magnitude against its calibration thresholds."""
+        """Transform windows and score their low-component magnitudes.
+
+        The median and upper quantile are measured on the first scored window
+        set, then reused for subsequent inference calls.
+        """
         if not self.low_weight_pca:
             raise RuntimeError("low_weight_pca is not enabled")
-        if (self._pca_transform is None or self._low_weight_count is None or
-                self._low_weight_median is None or self._low_weight_upper is None):
+        if self._pca_transform is None or self._low_weight_count is None:
             raise RuntimeError("pca_calibration must run before low_weight_pca scoring")
         coefficients = self._pca_transform(Z)
         magnitudes = self._low_component_magnitude(
             coefficients, self._low_weight_count)
+        if self._low_weight_median is None or self._low_weight_upper is None:
+            self._low_weight_median = float(np.median(magnitudes))
+            self._low_weight_upper = float(
+                np.quantile(magnitudes, self.low_weight_quantile))
         denominator = max(
             self._low_weight_upper - self._low_weight_median, 1e-12)
         return np.clip(
@@ -807,7 +810,7 @@ class RAFA(BaseDetector):
         gidx = np.asarray(idx)  # window start positions within this chunk
         try:
             if self.low_weight_pca:
-                # Calibrate the auxiliary score but keep raw Z for ingestion.
+                # Fit the auxiliary PCA but keep raw Z for ingestion.
                 self.pca_calibration(Z)
             # ---- 2) ingest ALL window rows into ONE vector DB ----------- #
             self.ingest_series(Z, gidx)

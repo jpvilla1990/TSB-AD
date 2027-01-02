@@ -321,10 +321,9 @@ def test_pca_ratio_uses_embedding_width():
     d._ft = fake
     try:
         Z = np.random.default_rng(4).normal(0, 1, (10, 200))
-        transform, transformed = d.pca_calibration(Z)
+        transform = d.pca_calibration(Z)
         assert d._pca.n_components_ == 8
         assert d._low_weight_count == 4
-        assert transformed.shape == (10, 8)
         assert transform(Z[:2]).shape == (2, 8)
         assert fake.calls == [(10, 200), (2, 200)]
     finally:
@@ -337,10 +336,10 @@ def test_pca_ratio_uses_window_width_without_embeddings():
     try:
         # Two flattened channels: feature width 12 must not replace W=6.
         Z = np.random.default_rng(5).normal(0, 1, (20, 12))
-        _, transformed = d.pca_calibration(Z)
+        transform = d.pca_calibration(Z)
         assert d._pca.n_components_ == 12
         assert d._low_weight_count == 3
-        assert transformed.shape == (20, 12)
+        assert transform(Z[:2]).shape == (2, 12)
     finally:
         d.close()
 
@@ -348,25 +347,30 @@ def test_pca_ratio_uses_window_width_without_embeddings():
 # --------------------------------------------------------------------------- #
 # 7. Low-weight PCA auxiliary score
 # --------------------------------------------------------------------------- #
-def test_low_weight_calibration_and_formula():
+def test_low_weight_inference_and_formula():
     d = RAFA(slidingWindow=4, embeddings=False, low_weight_pca=True,
              pca_ratio=0.5, low_weight_quantile=0.95,
              use_density=False, use_distance_in_radius=False,
              use_knn_dist=False)
     try:
         Z = np.random.default_rng(6).normal(0, 1, (8, 4))
-        _, transformed = d.pca_calibration(Z)
+        transform = d.pca_calibration(Z)
         assert d._pca.n_components_ == 4
         assert d._low_weight_count == 2
-        assert transformed.shape == (8, 4)
+        assert d._low_weight_median is None
+        assert d._low_weight_upper is None
+
+        # Transformation and threshold measurement happen only at scoring.
+        coefficients = transform(Z)
+        assert coefficients.shape == (8, 4)
         magnitudes = d._low_component_magnitude(
-            transformed, d._low_weight_count)
+            coefficients, d._low_weight_count)
         median = np.median(magnitudes)
         upper = np.quantile(magnitudes, 0.95)
-        assert d._low_weight_median == median
-        assert d._low_weight_upper == upper
         expected = np.clip((magnitudes - median) / (upper - median), 0, 1)
         assert np.allclose(d._low_weight_score(Z), expected)
+        assert d._low_weight_median == median
+        assert d._low_weight_upper == upper
         assert not d.use_density
     finally:
         d.close()
