@@ -76,9 +76,9 @@ class RAFA(BaseDetector):
     Parameters
     ----------
     slidingWindow : int
-        Window length W (timesteps), kept unchanged. When the estimated
-        non-overlapping window count ``n // W`` is below
-        ``min_number_windows``, only the kNN-distance component is used.
+        Requested window length W (timesteps). For each series or chunk, W is
+        reduced when needed to target ``min_number_windows`` non-overlapping
+        windows, estimated with stride == W. The actual ``step`` is unchanged.
     n_neighbors : int
         Number of genuine nearest neighbours ``k`` used for calibration
         (default 5).
@@ -133,7 +133,7 @@ class RAFA(BaseDetector):
         averaged for the ``use_knn_dist`` component (default 50).
 
         The final score is the MEAN of the enabled components; if all
-        components are disabled, density is re-enabled so a run never degrades.
+        three are disabled, density is re-enabled so a run never degrades.
     embeddings : bool
         Enable foundation-model embeddings (default False). When True, every
         window is embedded with the foundation model before ingest, and
@@ -167,9 +167,10 @@ class RAFA(BaseDetector):
         capped at the number of windows and features.
     """
 
-    # Global score-selection target, intentionally not a constructor parameter.
-    # The estimate uses stride == W; window size and the actual step are fixed.
-    min_number_windows = 5
+    # Global sizing target, intentionally not a constructor parameter.
+    # Window selection estimates non-overlapping windows with stride == W;
+    # the actual ``step`` used to build windows is left unchanged.
+    min_number_windows = 100
 
     def __init__(self, slidingWindow=100, n_neighbors=100,
                  radius_percentile=0.15, calib_samples=1000,
@@ -235,8 +236,8 @@ class RAFA(BaseDetector):
         if not (self.use_density or self.use_distance_in_radius or
                 self.use_knn_dist or self.low_weight_pca):
             self.use_density = True
-        self._knn_only_fallback = False
         self.slidingWindow = int(slidingWindow)
+        self._requested_slidingWindow = self.slidingWindow
         self.n_neighbors = int(n_neighbors)
         self.radius_percentile = float(radius_percentile)
         self.calib_samples = int(calib_samples)
@@ -255,25 +256,27 @@ class RAFA(BaseDetector):
         self._median_s_in_r = None
         self._k_calibrated = None
 
-    def _set_knn_only_fallback(self, n):
-        """Use kNN-only scoring below the estimated window-count target.
+    def _adjust_window_size(self, n):
+        """Reduce W to target non-overlapping windows, without changing step.
 
-        The count is ``n // W`` (stride equal to W for estimation only).
-        Window size and the actual window step remain unchanged.
+        Sizing uses ``n // W`` with stride equal to W, as requested. Window 1
+        is the lower bound so short series are not discarded by this rule.
         """
         min_windows = int(self.min_number_windows)
         if min_windows < 1:
             raise ValueError("min_number_windows must be at least 1")
-        if self.slidingWindow < 1:
+        if self._requested_slidingWindow < 1:
             raise ValueError("slidingWindow must be at least 1")
-        estimated_windows = int(n) // self.slidingWindow
-        self._knn_only_fallback = estimated_windows < min_windows
-        if self._knn_only_fallback:
+        n = int(n)
+        max_window = max(1, n // min_windows)
+        adjusted = min(self._requested_slidingWindow, max_window)
+        previous = self.slidingWindow
+        self.slidingWindow = adjusted
+        if adjusted != previous:
             print(
-                f"RAFA: length {int(n)} gives {estimated_windows} estimated "
-                f"windows at slidingWindow={self.slidingWindow}, below "
-                f"min_number_windows={min_windows}; using only the "
-                f"kNN-distance score (actual step={self.step}).",
+                f"RAFA: slidingWindow {previous} -> {adjusted} for length {n}; "
+                f"min_number_windows={min_windows} uses stride=W for sizing "
+                f"only (actual step={self.step}).",
                 flush=True,
             )
 
@@ -732,8 +735,6 @@ class RAFA(BaseDetector):
         # restriction) vs. the calibration median in-radius distance.
         knn_dist_score = np.clip(mean_dist_all / self._calib_med - 1.0, 0.0, 1.0)
         knn_dist_score = np.where(np.isfinite(knn_dist_score), knn_dist_score, 1.0)
-        if self._knn_only_fallback and not self.low_weight_pca:
-            return knn_dist_score
         parts = [p for p, on in ((dens_score, self.use_density),
                                  (dist_score, self.use_distance_in_radius),
                                  (knn_dist_score, self.use_knn_dist)) if on]
@@ -779,7 +780,7 @@ class RAFA(BaseDetector):
         elif X.ndim != 2:
             raise ValueError(f"X must be 1D (n,) or 2D (n, d); got shape {X.shape}")
         n = X.shape[0]
-        self._knn_only_fallback = False
+        self.slidingWindow = self._requested_slidingWindow
         if self.global_normalize:
             X = self._global_normalize(X)
         if self.embeddings:
@@ -818,7 +819,7 @@ class RAFA(BaseDetector):
         """
         X = np.asarray(X, dtype=np.float64)
         n = X.shape[0]
-        self._set_knn_only_fallback(n)
+        self._adjust_window_size(n)
         # FAIL FAST: calibration needs >= 2 genuinely (W-separated) windows,
         # i.e. starts 0 and W must both fit => n >= 2W. Series shorter than
         # that cannot be scored — tell the caller up front.

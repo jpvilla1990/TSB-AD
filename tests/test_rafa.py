@@ -175,48 +175,6 @@ def test_too_short_for_window_raises():
     assert raised, "expected ValueError for n < 2W"
 
 
-def test_min_window_score_selection_boundary():
-    d = RAFA(slidingWindow=100)
-    try:
-        assert d.min_number_windows == 5
-        d._set_knn_only_fallback(499)
-        assert d._knn_only_fallback
-        assert d.slidingWindow == 100
-        d._set_knn_only_fallback(500)
-        assert not d._knn_only_fallback
-        assert d.slidingWindow == 100
-    finally:
-        d.close()
-
-
-def test_min_window_fallback_selects_knn_only():
-    d = RAFA(slidingWindow=100, use_density=True,
-             use_distance_in_radius=True, use_knn_dist=True)
-    try:
-        d._db = object()
-        d._radius = 1.0
-        d._calib_med = 2.0
-        d._median_s_in_r = 4.0
-        s_in_r = np.array([2.0, 4.0])
-        med_dist = np.array([2.0, 4.0])
-        mean_dist_all = np.array([2.0, 4.0])
-        d._score_windows = lambda Z, radius, gidx: (
-            s_in_r, med_dist, mean_dist_all)
-        Z = np.zeros((2, 100))
-        gidx = np.array([0, 100])
-        dens = np.maximum(1.0 - s_in_r / 4.0, 0.0)
-        dist = np.clip(med_dist / 2.0 - 1.0, 0.0, 1.0)
-        knn = np.clip(mean_dist_all / 2.0 - 1.0, 0.0, 1.0)
-
-        d._knn_only_fallback = False
-        assert np.allclose(d._score_all_windows(Z, gidx),
-                           (dens + dist + knn) / 3.0)
-        d._knn_only_fallback = True
-        assert np.allclose(d._score_all_windows(Z, gidx), knn)
-    finally:
-        d.close()
-
-
 # --------------------------------------------------------------------------- #
 # 5. Scoring path vs. brute force
 # --------------------------------------------------------------------------- #
@@ -435,6 +393,7 @@ def test_low_weight_only_ingests_raw_windows():
     d = RAFA(slidingWindow=2, step=1, low_weight_pca=True,
              pca_ratio=0.5, use_density=False,
              use_distance_in_radius=False, use_knn_dist=False)
+    d.min_number_windows = 1
     captured = {}
     try:
         d.ingest_series = lambda Z, gidx: captured.update(
@@ -464,7 +423,6 @@ def test_low_weight_only_skips_existing_score_fallback():
             np.array([2.0, 4.0]), np.array([2.0, 4.0]),
             np.array([2.0, 4.0]))
         d._low_weight_score = lambda Z: np.array([0.25, 0.75])
-        d._knn_only_fallback = True
         Z = np.zeros((2, 100))
         gidx = np.array([0, 100])
         assert np.allclose(d._score_all_windows(Z, gidx), [0.25, 0.75])
@@ -495,14 +453,15 @@ def test_low_weight_wrapper_smoke():
         "pca_ratio": 0.1,
     }
     rng = np.random.default_rng(11)
-    t = np.arange(1200)
+    t = np.arange(10000)
     data = (np.sin(2 * np.pi * t / 40) +
             0.05 * rng.normal(0, 1, len(t)))[:, None]
-    data[600:610, 0] += 5.0
+    data[6000:6010, 0] += 5.0
     scores = np.asarray(run_RAFA_all(data, **hp)).ravel()
     assert scores.shape == (len(data),)
     assert np.isfinite(scores).all()
-    assert scores.min() >= 0.0 and scores.max() <= 1.0
+    # Timeline folding can introduce round-off at the exact bounds.
+    assert scores.min() >= -1e-12 and scores.max() <= 1.0 + 1e-12
     assert scores.std() > 0.0
 
 
