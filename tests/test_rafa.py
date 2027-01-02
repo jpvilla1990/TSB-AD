@@ -301,6 +301,72 @@ def test_scoring_matches_brute_force():
     d.close()
 
 
+# --------------------------------------------------------------------------- #
+# 6. Fixed-window kNN-only fallback
+# --------------------------------------------------------------------------- #
+def test_min_window_score_selection_boundary():
+    d = RAFA(slidingWindow=200)
+    try:
+        assert d.min_number_windows == 5
+        d._set_knn_only_fallback(999)  # 999 // 200 == 4
+        assert d._knn_only_fallback
+        assert d.slidingWindow == 200
+        d._set_knn_only_fallback(1000)  # 1000 // 200 == 5
+        assert not d._knn_only_fallback
+        assert d.slidingWindow == 200
+        d._set_knn_only_fallback(4031)
+        assert not d._knn_only_fallback
+        assert d.slidingWindow == 200
+    finally:
+        d.close()
+
+
+def test_min_window_fallback_selects_knn_only():
+    d = RAFA(slidingWindow=200, use_density=True,
+             use_distance_in_radius=True, use_knn_dist=True)
+    try:
+        d._db = object()
+        d._radius = 1.0
+        d._calib_med = 2.0
+        d._median_s_in_r = 4.0
+        s_in_r = np.array([2.0, 4.0])
+        med_dist = np.array([2.0, 4.0])
+        mean_dist_all = np.array([2.0, 4.0])
+        d._score_windows = lambda Z, radius, gidx: (
+            s_in_r, med_dist, mean_dist_all)
+        Z = np.zeros((2, 200))
+        gidx = np.array([0, 200])
+        dens = np.maximum(1.0 - s_in_r / 4.0, 0.0)
+        dist = np.clip(med_dist / 2.0 - 1.0, 0.0, 1.0)
+        knn = np.clip(mean_dist_all / 2.0 - 1.0, 0.0, 1.0)
+
+        d._knn_only_fallback = False
+        assert np.allclose(d._score_all_windows(Z, gidx),
+                           (dens + dist + knn) / 3.0)
+        d._knn_only_fallback = True
+        assert np.allclose(d._score_all_windows(Z, gidx), knn)
+    finally:
+        d.close()
+
+
+def test_fit_chunk_preserves_requested_window():
+    d = RAFA(slidingWindow=200)
+    captured = {}
+    try:
+        d.ingest_series = lambda Z, gidx: captured.update(
+            Z=Z.copy(), gidx=gidx.copy())
+        d._calibrate_pooled = lambda Z, gidx: None
+        d._score_all_windows = lambda Z, gidx: np.zeros(len(gidx))
+        X = np.arange(4031, dtype=float)
+        timeline = d.fit_chunk(X)
+        assert captured["Z"].shape[1] == 200
+        assert d.slidingWindow == 200
+        assert not d._knn_only_fallback
+        assert timeline.shape == X.shape
+    finally:
+        d.close()
+
+
 def _run_all():
     tests = [v for k, v in sorted(globals().items())
              if k.startswith("test_") and callable(v)]

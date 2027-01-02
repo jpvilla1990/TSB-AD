@@ -225,7 +225,8 @@ def run_RAFA_density_only(data, slidingWindow=100, n_neighbors=100,
                     use_density=True, use_distance_in_radius=False, use_knn_dist=False,
                     global_normalize=True,
                     embeddings=False, embedding_model='anlu',
-                    embedding_pool='mean', debug_csv=None, debug_label=''):
+                    embedding_pool='mean', max_ram_gb=None,
+                    debug_csv=None, debug_label=''):
     """RAFA (raw z-scored windows, w=100) with the DENSITY score only by
     default: ReLU(1 - count_in_radius / median_count_in_radius), the deficit
     of genuine neighbours inside the calibrated radius (score in [0, 1]).
@@ -241,7 +242,8 @@ def run_RAFA_density_only(data, slidingWindow=100, n_neighbors=100,
                  use_knn_dist=use_knn_dist,
                  global_normalize=global_normalize,
                  embeddings=embeddings, embedding_model=embedding_model,
-                 embedding_pool=embedding_pool, debug_csv=debug_csv)
+                 embedding_pool=embedding_pool, max_ram_gb=max_ram_gb,
+                 debug_csv=debug_csv)
     clf.debug_label = debug_label
     try:
         clf.fit(data)
@@ -255,7 +257,8 @@ def run_RAFA_distance_in_radius_only(data, slidingWindow=100, n_neighbors=100,
                     use_density=False, use_distance_in_radius=True, use_knn_dist=False,
                     global_normalize=True,
                     embeddings=False, embedding_model='anlu',
-                    embedding_pool='mean', debug_csv=None, debug_label=''):
+                    embedding_pool='mean', max_ram_gb=None,
+                    debug_csv=None, debug_label=''):
     """RAFA (raw z-scored windows, w=100) with the IN-RADIUS DISTANCE score
     only by default: clip(median in-radius neighbour distance / calibration
     median in-radius distance - 1, 0, 1). Signature default radius is P15
@@ -271,7 +274,8 @@ def run_RAFA_distance_in_radius_only(data, slidingWindow=100, n_neighbors=100,
                  use_knn_dist=use_knn_dist,
                  global_normalize=global_normalize,
                  embeddings=embeddings, embedding_model=embedding_model,
-                 embedding_pool=embedding_pool, debug_csv=debug_csv)
+                 embedding_pool=embedding_pool, max_ram_gb=max_ram_gb,
+                 debug_csv=debug_csv)
     clf.debug_label = debug_label
     try:
         clf.fit(data)
@@ -285,7 +289,8 @@ def run_RAFA_all(data, slidingWindow=100, n_neighbors=100,
                     use_density=True, use_distance_in_radius=True, use_knn_dist=False,
                     global_normalize=True,
                     embeddings=False, embedding_model='anlu',
-                    embedding_pool='mean', debug_csv=None, debug_label=''):
+                    embedding_pool='mean', max_ram_gb=None,
+                    debug_csv=None, debug_label=''):
     """RAFA (raw z-scored windows, w=100) with ALL THREE scores enabled:
     final score = mean(density, in-radius distance, and the kNN-distance
     term when use_knn_dist is set; HP_list passes use_knn_dist=True, so
@@ -304,7 +309,8 @@ def run_RAFA_all(data, slidingWindow=100, n_neighbors=100,
                  use_knn_dist=use_knn_dist,
                  global_normalize=global_normalize,
                  embeddings=embeddings, embedding_model=embedding_model,
-                 embedding_pool=embedding_pool, debug_csv=debug_csv)
+                 embedding_pool=embedding_pool, max_ram_gb=max_ram_gb,
+                 debug_csv=debug_csv)
     clf.debug_label = debug_label
     try:
         clf.fit(data)
@@ -318,7 +324,8 @@ def run_RAFA_knn_only(data, slidingWindow=100, n_neighbors=100,
                     use_density=False, use_distance_in_radius=False, use_knn_dist=True,
                     global_normalize=True,
                     embeddings=False, embedding_model='anlu',
-                    embedding_pool='mean', debug_csv=None, debug_label=''):
+                    embedding_pool='mean', max_ram_gb=None,
+                    debug_csv=None, debug_label=''):
     """RAFA (raw z-scored windows, w=100) with the kNN-AVERAGE-DISTANCE
     score only: clip(mean distance to the NEAREST knn_k=50 genuine
     neighbours / calibration median in-radius distance - 1, 0, 1).
@@ -333,7 +340,8 @@ def run_RAFA_knn_only(data, slidingWindow=100, n_neighbors=100,
                  use_knn_dist=use_knn_dist,
                  global_normalize=global_normalize,
                  embeddings=embeddings, embedding_model=embedding_model,
-                 embedding_pool=embedding_pool, debug_csv=debug_csv)
+                 embedding_pool=embedding_pool, max_ram_gb=max_ram_gb,
+                 debug_csv=debug_csv)
     clf.debug_label = debug_label
     try:
         clf.fit(data)
@@ -347,7 +355,8 @@ def run_RAFA_dd(data, slidingWindow=100, n_neighbors=100,
                     use_density=True, use_distance_in_radius=True, use_knn_dist=False,
                     global_normalize=True,
                     embeddings=False, embedding_model='anlu',
-                    embedding_pool='mean', debug_csv=None, debug_label=''):
+                    embedding_pool='mean', max_ram_gb=None,
+                    debug_csv=None, debug_label=''):
     """RAFA (raw z-scored windows, w=100) with DENSITY + IN-RADIUS DISTANCE
     scores only (NO kNN-distance term):
     final score = mean(density, in-radius-distance).
@@ -362,7 +371,8 @@ def run_RAFA_dd(data, slidingWindow=100, n_neighbors=100,
                  use_knn_dist=use_knn_dist,
                  global_normalize=global_normalize,
                  embeddings=embeddings, embedding_model=embedding_model,
-                 embedding_pool=embedding_pool, debug_csv=debug_csv)
+                 embedding_pool=embedding_pool, max_ram_gb=max_ram_gb,
+                 debug_csv=debug_csv)
     clf.debug_label = debug_label
     try:
         clf.fit(data)
